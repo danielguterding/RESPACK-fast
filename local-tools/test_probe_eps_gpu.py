@@ -97,10 +97,65 @@ def check_forms():
     print('Rectangular wrap, nonnormal residuals and negative weights passed')
 
 
+def check_gcr(xp):
+    """Deliberately divergent unit steps and a singular preconditioner."""
+    rng = np.random.default_rng(72638)
+    n = 23
+
+    def z(*shape):
+        return rng.normal(size=shape)+1j*rng.normal(size=shape)
+
+    a = z(n, n)
+    a = np.diag(np.linspace(2.2, 6., n))+(a-a.conj().T)*.1
+    # A and its adjoint have a positive real part even though A is
+    # nonnormal. The unscaled Richardson steps grow by at least 1.2.
+    bound = np.sqrt(1.-(2.2/np.linalg.norm(a, 2))**2)
+    a = xp.asarray(a)
+    x = xp.asarray(z(n, 3))
+    x[:, 2] = 0.
+    rhs = xp.hstack((x, x))
+
+    def apply(t):
+        return xp.hstack((a@t[:, :3], a.conj().T@t[:, 3:]))
+
+    def poor(t):
+        out = t.copy()
+        out[:, 1::3] = 0.
+        return out
+
+    def norms(t):
+        return w4.host(xp, xp.linalg.norm(t, axis=0))
+
+    trial = xp.zeros_like(rhs)
+    for _ in range(10):
+        trial += rhs-apply(trial)
+    growth = np.linalg.norm(norms(rhs-apply(trial)))/np.linalg.norm(norms(rhs))
+    assert growth > 6.
+    trial.fill(0.)
+    raw = xp.zeros(6, dtype=bool)
+    calls = 0
+    for step in range(64):
+        if step % 5 == 0:
+            history = []
+            residual = rhs-apply(trial)
+        before = norms(residual)
+        previous = w4.host(xp, raw)
+        raw = probe.gcr_update(trial, residual, history, raw, apply, poor, xp)
+        fresh = norms(rhs-apply(trial))
+        np.testing.assert_allclose(fresh, norms(residual), atol=2.e-13, rtol=1.e-12)
+        assert np.all(fresh <= np.where(previous, bound, 1.)*before+2.e-13)
+        calls += int(previous.sum())
+        if fresh.max() < 1.e-11:
+            break
+    assert calls and fresh.max() < 1.e-11
+    print(f'GCR: {step+1} updates, maximum residual {fresh.max():.6g}, '
+          f'{calls} raw corrections, unit step growth {growth:.6g}', flush=True)
+
+
 def dense_check(small, large, program, xp, panels):
     mesh = [3]*3
     a, b = [w4.run(root, mesh, selection='1-2', xp=np) for root in (small, large)]
-    for contrast in (None, 2):
+    for contrast, restart in ((None, 0), (2, 0), (2, 3)):
         def form(y):
             if contrast is None:
                 return y[0, 0, 0, 0].real
@@ -108,7 +163,12 @@ def dense_check(small, large, program, xp, panels):
 
         cols = panels if contrast else 0
         doc = probe.run(small, mesh, 2.71, program, contrast=contrast, iterations=3, goal_meV=1.e-7,
-                        source_tolerance=1.e-8, dielectric_columns=cols, batch=3, xp=xp)
+                        source_tolerance=1.e-8, dielectric_columns=cols, batch=3, gcr=restart, xp=xp)
+        for block in doc['blocks']:
+            for row in block['directions']:
+                steps = [v['step'] for v in row['trace']]
+                assert steps[0] == 0 and steps[-1] <= 3 and steps == sorted(set(steps))
+                assert len(row['gcr_raw_columns']) == (steps[-1] if restart else 0)
         old, target = form(a['W']), form(b['W'])
         old_lo, old_hi = doc['source_interval_eV']
         d_lo, d_hi = doc['change_eV']
@@ -120,6 +180,29 @@ def dense_check(small, large, program, xp, panels):
         assert abs(doc['bare_eV']-form(a['V'])) <= 1.e-12 and abs(doc['source_eV']-form(a['W'])) <= 1.e-11
         assert lo-1.e-12 <= target <= hi+1.e-12 and abs(doc['source_eV']-target) > 1.e-6
         print(f'Contrast {contrast}: direct {target:.14g} eV in [{lo:.14g}, {hi:.14g}] eV', flush=True)
+
+
+def check_refinement(low, helper, xp):
+    """A degraded saved inverse must not set the precision of the difference."""
+    f = low/'dir-eps/q002/dat.epsqw.600'
+    data = f.read_bytes()
+    try:
+        # One ordinary Fortran complex record on this small grid.
+        payload = np.frombuffer(data[4:-4], dtype='<c16')
+        f.write_bytes(data[:4]+(payload*(1+5.e-6)).tobytes()+data[-4:])
+        doc = probe.run(low, [3]*3, 1.64, helper, q=2, iterations=4, goal_meV=1.e-12,
+                        dielectric_columns=3, gcr=2, batch=3, xp=xp)
+        row = doc['blocks'][0]['directions'][0]
+        assert not doc['complete'] and doc['goal_reached']
+        assert 4.9e-6 < row['initial_relative_residual'] < 5.1e-6
+        assert doc['change_eV'][0] <= 0. <= doc['change_eV'][1]
+        assert abs(doc['change_vs_saved_eV'][0]) > 1.e-10
+        assert len(row['source_trace']) >= 2 and row['source_gcr_raw_columns']
+        assert row['operator_passes'] == sum(len(row[p+s]) for p in ('', 'source_')
+                                             for s in ('trace', 'gcr_raw_columns'))-1
+    finally:
+        f.write_bytes(data)
+    print('GCR refined both endpoints of a perturbed equal-cutoff comparison', flush=True)
 
 
 def check_matrices(root, program, xp):
@@ -152,6 +235,7 @@ def main():
     else:
         xp = np
     check_forms()
+    check_gcr(xp)
     for key in list(os.environ):
         if key.startswith('RESPACK_'):
             del os.environ[key]
@@ -177,6 +261,7 @@ def main():
         scan.run(states, inp, args.program, shlex.split(args.launcher), base/'high', [10])
         low = base/'low/b10'
         dense_check(low, base/'high/b10', helper, xp, 3)
+        check_refinement(low, helper, xp)
         # Expected refusals. The source files are private to this temporary directory.
         for file in (table, states/'dir-wan/dat.umat', states/'dir-wfn/dat.wfn'):
             original = file.read_bytes()

@@ -96,38 +96,77 @@ def forms(x, yz, ayaz, floor, xp):
     return stats, residual
 
 
-def solve(op, axis, x, factors, steps, goal, check, columns, xp):
-    star = op.model.stars[op.iq]
-    src = replace(star, blocks=[star.blocks[axis]])
-    source_hash = digest(src.blocks[0])
-    low = xp.asarray(op.low)
-    matrix = None if columns else w4.inverse(src, xp)
+def dot(x, y, xp):
+    return xp.sum(x.conj()*y, axis=0)
 
-    def update(rhs):
-        return apply_inverse(rhs, low, matrix, lambda: w4.inverse_panels(src, columns, xp), xp)
 
+def gcr_update(yz, residual, history, raw, apply, precondition, xp):
+    """One GCR correction per column, with independent primal and adjoint coefficients.
+
+    The stored pairs are (p, A p) with orthonormal images for the
+    corresponding operator. If the preceding step reduced the norm by
+    less than a factor of two, include the raw residual this time.
+    """
+    before = xp.linalg.norm(residual, axis=0)
+    if bool(raw.any()):
+        # Restart before a fallback. In exact arithmetic a nonzero raw
+        # image now survives even the relative dependence test below.
+        history.clear()
+        if bool(raw.all()):
+            direction = residual.copy()
+        else:
+            direction = xp.where(raw[None, :], residual, precondition(residual))
+    else:
+        direction = precondition(residual)
+    image = apply(direction)
+    scale = xp.linalg.norm(image, axis=0)
+    for _ in range(2):
+        for d, v in history:
+            c = dot(v, image, xp)
+            image -= v*c
+            direction -= d*c
+    size = xp.linalg.norm(image, axis=0)
+    # A nearly dependent column is set aside. The fresh residual at a
+    # restart or an unpreconditioned next step can recover that column.
+    usable = size > (64*np.finfo(float).eps)*scale
+    factor = usable/xp.where(usable, size, 1.)
+    image *= factor
+    direction *= factor
+    c = dot(image, residual, xp)
+    yz += direction*c
+    residual -= image*c
+    history.append((direction, image))
+    after = xp.linalg.norm(residual, axis=0)
+    require(bool((xp.isfinite(scale) & xp.isfinite(size) & xp.isfinite(after)).all()),
+            'Nonfinite GCR update')
+    return after > .5*before
+
+
+def gcr_block(yz, residual, raw, apply, precondition, count, factors, floor, goal, xp):
+    """A bounded history, terminated early only to request a fresh evaluation."""
+    history, counts = [], []
+    t = yz.shape[1]//2
+    for _ in range(count):
+        counts.append(int(raw.sum()))
+        raw = gcr_update(yz, residual, history, raw, apply, precondition, xp)
+        rn = host(xp, xp.linalg.norm(residual, axis=0))
+        if float(factors@(rn[:t]*rn[t:]))/(2*floor) <= goal:
+            break
+    return raw, counts
+
+
+def refine(x, yz, action, update, initial, factors, steps, goal, gcr, xp, label):
+    """Refine a pair of trial solutions. The initial action is shared by the two spheres."""
     t = x.shape[1]
-    x = xp.asarray(x)
-    rhs = xp.zeros((len(x), 2*t), dtype=xp.complex128)
-    rhs[low] = xp.hstack((x[low], x[low]))
-    yz = update(rhs)
-    del rhs
-    base = host(xp, xp.sum(x[low].conj()*(yz[low, :t]-x[low]), axis=0)).real
     mid, best = np.zeros(t), np.full(t, np.inf)
-    trace = []
-    for step in range(steps+1):
-        ayaz, floor = op.apply(yz, axis)
+    trace, raw_counts = [], []
+    raw = xp.zeros(2*t, dtype=bool)
+    step = 0
+    while True:
+        # Only a new application to the actual trials enters an interval.
+        # Neither an extrapolated nor a recursively updated residual suffices.
+        ayaz, floor = initial if step == 0 else action(yz)
         stats, residual = forms(x, yz, ayaz, floor, xp)
-        if not step:
-            # At step zero the trials vanish outside the original sphere.
-            # Restriction recovers the small-sphere operator on these columns.
-            small, _ = forms(x[low], yz[low], ayaz[low], floor, xp)
-            source_mid = float(factors@small[0])
-            source_half = float(factors@small[1])
-            norm = xp.linalg.norm(x[low], axis=0)
-            rel = xp.linalg.norm(residual[low], axis=0)/xp.maximum(xp.hstack((norm, norm)), 1.e-14)
-            error = float(rel.max())
-            require(error <= check, f'Small-sphere reconstruction error {error:.6g} exceeds {check:.6g}')
         center, radius, rn, sn = stats
         # Keep the best disk for each field separately. Avoid intersecting
         # nearly coincident numerical intervals of sub-roundoff width.
@@ -137,27 +176,78 @@ def solve(op, axis, x, factors, steps, goal, check, columns, xp):
                           primal_norm=rn.tolist(), adjoint_norm=sn.tolist()))
         # Accumulate radii independently of their centers to avoid cancellation.
         half = float(factors@best)
-        print(f'q={op.iq+1} direction={axis+1} step={step} '
-              f'change half-width={1000*(half+source_half):.6g} meV', flush=True)
-        if step == steps or half+source_half <= goal:
+        if label:
+            print(f'{label} step={step} half-width={1000*half:.6g} meV', flush=True)
+        if step == steps or half <= goal:
             break
-        yz += update(residual)
+        if gcr:
+            raw, counts = gcr_block(yz, residual, raw, lambda p: action(p)[0], update,
+                                    min(gcr, steps-step), factors, floor, goal, xp)
+            raw_counts.extend(counts)
+            step += len(counts)
+        else:
+            yz += update(residual)
+            step += 1
+    return dict(trace=trace, gcr_raw_columns=raw_counts, best_half_width_eV=half,
+                interval_correction_eV=[float(factors@mid)-half, float(factors@mid)+half])
+
+
+def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0):
+    star = op.model.stars[op.iq]
+    src = replace(star, blocks=[star.blocks[axis]])
+    source_hash = digest(src.blocks[0])
+    low = xp.asarray(op.low)
+    compact = xp.arange(len(low))
+    matrix = None if columns else w4.inverse(src, xp)
+
+    def update(rhs, indices=low):
+        return apply_inverse(rhs, indices, matrix, lambda: w4.inverse_panels(src, columns, xp), xp)
+
+    def restricted(p):
+        full = xp.zeros((len(x), p.shape[1]), dtype=xp.complex128)
+        full[low] = p
+        out, a = op.apply(full, axis)
+        return out[low], a
+
+    t = x.shape[1]
+    x = xp.asarray(x)
+    rhs = xp.zeros((len(x), 2*t), dtype=xp.complex128)
+    rhs[low] = xp.hstack((x[low], x[low]))
+    yz = update(rhs)
+    ayaz, floor = op.apply(yz, axis)
+    norm = xp.linalg.norm(rhs[low], axis=0)
+    rel = xp.linalg.norm(rhs[low]-ayaz[low], axis=0)/xp.maximum(norm, 1.e-14)
+    error = float(rel.max())
+    require(error <= check, f'Small-sphere reconstruction error {error:.6g} exceeds {check:.6g}')
+    del rhs
+    base = host(xp, dot(x[low], yz[low, :t]-x[low], xp)).real
+
+    # At step zero the trials vanish outside the original sphere.
+    # Restriction recovers the small-sphere operator on these columns.
+    label = f'q={op.iq+1} direction={axis+1}'
+    small = refine(x[low], yz[low], restricted, lambda p: update(p, compact), (ayaz[low], floor),
+                   factors, steps if gcr else 0, .5*goal, gcr, xp, label+' source' if gcr else '')
+    large = refine(x, yz, lambda p: op.apply(p, axis), update, (ayaz, floor), factors, steps,
+                   max(0., goal-small['best_half_width_eV']), gcr, xp, label+' target')
+    passes = sum(len(d['trace'])+len(d['gcr_raw_columns']) for d in (small, large))-1
     require(source_hash == digest(src.blocks[0]), 'Small inverse changed during iteration')
     return dict(direction=axis+1, inverse_sha256=source_hash, initial_relative_residual=error,
-                scale_eV=factors.tolist(), trace=trace, source_correction_eV=float(factors@base),
-                source_half_width_eV=source_half,
-                source_interval_correction_eV=[source_mid-source_half, source_mid+source_half],
-                best_half_width_eV=half, interval_correction_eV=[float(factors@mid)-half, float(factors@mid)+half])
+                scale_eV=factors.tolist(), operator_passes=passes, **large,
+                source_correction_eV=float(factors@base), source_trace=small['trace'],
+                source_gcr_raw_columns=small['gcr_raw_columns'],
+                source_half_width_eV=small['best_half_width_eV'],
+                source_interval_correction_eV=small['interval_correction_eV'])
 
 
 def run(root, mesh, cutoff, program, *, orbital=1, contrast=None, q=None, iterations=3,
         goal_meV=.01, source_tolerance=1.e-5, batch=16, scratch=None, velocity=None,
-        dielectric_columns=0, xp=np):
+        dielectric_columns=0, gcr=0, xp=np):
     tic = time.perf_counter()
     model = Model(root, mesh, velocity)
-    require(model.source_cutoff <= cutoff <= model.maximum and 0 <= iterations
+    require(model.source_cutoff <= cutoff <= model.maximum and type(iterations) is int and 0 <= iterations
             and 0 <= goal_meV < np.inf and 0 <= source_tolerance < np.inf
-            and batch > 0 and dielectric_columns >= 0, 'Invalid cutoff, iteration or memory parameters')
+            and batch > 0 and dielectric_columns >= 0 and type(gcr) is int and gcr >= 0,
+            'Invalid cutoff, iteration or memory parameters')
     ids = list(range(len(model.stars))) if q is None else [q-1]
     require(0 <= ids[0] < len(model.stars), 'Invalid one-based irreducible point')
     target = goal_meV*.001/sum(len(model.stars[i].blocks) for i in ids)
@@ -178,7 +268,7 @@ def run(root, mesh, cutoff, program, *, orbital=1, contrast=None, q=None, iterat
         directions = []
         total += bare
         for axis in range(len(star.blocks)):
-            row = solve(op, axis, x, scales, iterations, target, source_tolerance, dielectric_columns, xp)
+            row = solve(op, axis, x, scales, iterations, target, source_tolerance, dielectric_columns, xp, gcr)
             directions.append(row)
             half_meV += 1000*row['best_half_width_eV']
             source_half_meV += 1000*row['source_half_width_eV']
@@ -196,6 +286,7 @@ def run(root, mesh, cutoff, program, *, orbital=1, contrast=None, q=None, iterat
                 complete=q is None, mesh=model.mesh.tolist(), grid=list(grid), backend=xp.__name__,
                 source_sha256=model.fingerprints, weights_sha256=identity,
                 probe_sha256=digest(Path(__file__)), action_sha256=digest(Path(__file__).with_name('static_response.py')),
+                gcr_restart=gcr, max_updates=iterations, dielectric_columns=dielectric_columns,
                 bands=model.n, occupied=model.occ, source_Ry=model.source_cutoff, target_Ry=float(cutoff),
                 orbital=orbital, contrast=contrast, external_overlap_error=error, blocks=blocks,
                 bare_eV=bare, source_eV=old, source_interval_eV=[old_lo, old_hi], interval_eV=[lo, hi],
@@ -215,6 +306,8 @@ def main():
     parser.add_argument('--contrast', type=int, help='Subtract this orbital density and divide by sqrt(2)')
     parser.add_argument('--q', type=int, help='One irreducible point only, numbered from one')
     parser.add_argument('--iterations', type=int, default=3, help='Maximum updates after the initial probe')
+    parser.add_argument('--gcr', type=int, default=0, metavar='N',
+                        help='Use generalized conjugate residual with restart after N updates')
     parser.add_argument('--goal-mev', type=float, default=.01, help='Numerical half-width target for the change in meV')
     parser.add_argument('--source-tolerance', type=float, default=1.e-5, help='Small inverse residual test')
     parser.add_argument('--batch', type=int, default=16, help='Initial bands per FFT batch')
@@ -234,7 +327,7 @@ def main():
     doc = run(args.source, args.mesh, args.cutoff, program, orbital=args.orbital, contrast=args.contrast,
               q=args.q, iterations=args.iterations, goal_meV=args.goal_mev, source_tolerance=args.source_tolerance,
               batch=args.batch, scratch=args.scratch, velocity=args.velocity,
-              dielectric_columns=args.dielectric_columns, xp=xp)
+              dielectric_columns=args.dielectric_columns, gcr=args.gcr, xp=xp)
     text = json.dumps(doc, indent=2, allow_nan=False)
     with args.output.open('x') as out:
         out.write(text+'\n')

@@ -37,7 +37,9 @@ runs once per irreducible point. Avoid an MPI launcher around the probe.
   The output then has `complete=false`. It is only that star's contribution.
 - `--iterations 0` evaluates the initial trial. Additional steps use
   the original inverse on the small sphere and the identity outside.
-  The iteration can stagnate. Each field retains the smallest radius
+  The unit step can stagnate. For a convergent alternative in exact
+  arithmetic see [GCR](#convergence-for-a-fixed-dielectric). Each
+  field retains the smallest radius
   seen across all evaluated steps, including step zero.
 - `--goal-mev` is the requested numerical half-width for the **change**
   summed over the selected stars. The program writes a new JSON file
@@ -112,6 +114,64 @@ The interval concerns the specified pair of finite dielectrics. It
 gives no bound for further bands, larger cutoffs, a different mesh
 or a many-body observable.
 
+## Convergence for a fixed dielectric
+
+Use `--gcr 4 --iterations 12` for restarted generalized conjugate
+residual (GCR) updates when plain corrections are slow. This keeps up
+to four pairs of search directions and images for all columns. It
+requires a fresh operator application at the end of each block
+of up to four corrections. A small recurrence residual can request an early check.
+Only a fresh application of both operators to the trial solutions
+contributes to the reported intervals. `--gcr 0` (the default) keeps
+the simpler unit-step updates without any direction history.
+
+The following argument is for exact arithmetic with $a>0$ and finite
+$\|A\|_2$. For each column,
+GCR uses the small-sphere inverse on the low block and the identity on
+the high block as a preconditioner. It orthogonalizes the image of the
+new direction against the earlier images and minimizes the residual
+in that enlarged space. The old trial belongs to that space, so
+the residual norm cannot increase. If an update fails to halve the
+residual norm, the next direction for that column is the residual
+$r$ itself. This rule persists across restarts. A fallback clears
+the previous directions for the whole batch. A nonzero raw image
+therefore always survives the relative dependence test. On this
+step the search space contains all corrections $\alpha r$, hence
+
+$$
+ \|r_{\rm new}\|^2
+ \le \min_{\alpha\in\mathbb C}\|r-\alpha Ar\|^2
+ = \|r\|^2-\frac{|r^\dagger Ar|^2}{\|Ar\|^2}
+ \le \left(1-\frac{a^2}{\|A\|_2^2}\right)\|r\|^2
+$$
+
+for $r\ne0$. The adjoint has the same lower and upper norm bounds.
+In any two successive steps either the first step halves the norm
+or the second uses this line. Thus $\|r_{j+2}\|\le\theta\|r_j\|$ with
+$\theta=\max(1/2,\sqrt{1-a^2/\|A\|_2^2})<1$, even with a singular
+preconditioner. The rate can be slow.
+
+The compressed operator also has Hermitian part bounded below by
+$a I$. If the small-sphere estimate uses more than half of the
+allocated precision, GCR refines this endpoint first, using
+zero-padded vectors and restricting the actions to the small sphere.
+The remaining budget goes to the larger solve. Both endpoints share
+the initial application. `--iterations` caps updates per endpoint.
+For any positive requested half-width, in exact arithmetic the
+two contraction arguments guarantee termination at sufficient
+iteration count. This assumes the initial consistency check passes.
+The saved inverse itself is never changed.
+
+In the floating-point implementation two passes of orthogonalization
+are used. An image whose projected norm is at most 64 machine epsilons
+times its original norm is set aside. The next update can use the raw
+residual. Check `trace` for freshly measured residuals and
+`gcr_raw_columns` for the number of unpreconditioned directions at
+each step. `source_trace` and `source_gcr_raw_columns` record the
+same diagnostics for the smaller solve. `operator_passes` includes
+the checks. An iteration limit or loss of precision can prevent
+reaching the requested half-width.
+
 ## Limits, resources and verification
 
 Use the single-frequency band-cRPA mode of `scan_bands.py`. The
@@ -148,3 +208,8 @@ column and its adjoint with translated symmetries, time reversal and
 shuffled wave rows. It also checks both intervals and their difference
 for a charge and a neutral contrast, including an external velocity
 table, a restarted band sum, streamed columns and the static series.
+A separate complex, nonnormal example with a singular preconditioner
+checks the GCR fallback and the contraction bound against directly
+recomputed residuals. A perturbed small inverse at identical cutoffs
+tests that the refined difference contains zero even when comparison
+to the saved contraction alone would give an apparent change.
