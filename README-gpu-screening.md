@@ -124,8 +124,11 @@ mpirun -np 2 --bind-to none calc_chiqw < input.in > log.chiqw
 * For mixed precision BLAS products compute the result of the complex
   single precision GEMM in column panels. The second operand is a view
   into the original matrix with its original leading dimension. Each
-  panel is added to the same double precision susceptibility. The
-  `fp64` path already writes directly into it. This option leaves the
+  panel is added to the same double precision susceptibility. Convert
+  each block of at most `kc` transition rows to single precision once
+  for all frequencies. The original double precision tile stays
+  available for the Gamma wings. The `fp64` path already writes
+  directly into the susceptibility. This option leaves the
   experimental FP16 and fused products unchanged.
 * Copy back the response through at most one panel of pinned host
   memory per rank, for all precision choices. The zero-momentum
@@ -145,7 +148,11 @@ mpirun -np 2 --bind-to none calc_chiqw < input.in > log.chiqw
 
 For $n$ reciprocal vectors, $f$ frequencies and width $c\le n$, device
 storage for the susceptibility is still $16fn^2$ bytes. The single
-precision GEMM result uses $8nc$ bytes. The pinned host transfer buffer
+precision GEMM result uses $8nc$ bytes. For a call with $m$ transition
+rows and block length $k=\min(m,\mathtt{kc})$, the converted tile
+uses $8nk$ bytes instead of $8nm$. For example, with $n=40479$,
+$m=16384$ and $k=2048$ this buffer drops from 4.94 to 0.62 GiB.
+The weighted operand uses a further $8nk$ bytes. The pinned host transfer buffer
 uses $16nc$ bytes. The inverse stage uses one device matrix of $16n^2$
 bytes, one $16nc$ panel and another allocation of the larger of $16nc$
 and the queried LU device workspace. It also needs a $16n^2$ host

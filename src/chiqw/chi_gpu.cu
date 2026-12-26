@@ -1236,7 +1236,7 @@ static int chi0_fused(int rows, int L, const cc *A4, const cc *W4) {
 extern "C" int chi_gpu_gemm(const zc *Wh, const zc *Vh, int kc, int ldw, int row0, int nrw) {
   const int NG = g.NG, nen = g.nen, rows = nrw;
   const zc *At = g.At + (size_t)NG * row0, *W = Wh + row0, *V = Vh + row0;
-  size_t nA = (size_t)NG * rows, nW = (size_t)rows * nen;
+  const size_t nW = (size_t)rows * nen;
 #ifdef GPU_KC_MAX
   if (!g.gemm_mp && !g.gemm_dp && kc > GPU_KC_MAX) kc = GPU_KC_MAX;   // HIP CGEMM: shorter blocks for rocBLAS, see gpu_api.h
 #endif
@@ -1270,33 +1270,43 @@ extern "C" int chi_gpu_gemm(const zc *Wh, const zc *Vh, int kc, int ldw, int row
     }
 #endif
   } else {
-    if (ensure(&g.A4, &g.A4_cap, nA)) return -1;
+    // In panel mode, convert only the next kc pair densities. Keep the
+    // double tile for the Gamma wings and reuse each conversion across all
+    // frequencies. Without panels, retain the original GEMM loop order.
+    const int batch = g.columns ? kc : rows;
+    if (ensure(&g.A4, &g.A4_cap, (size_t)NG * batch)) return -1;
     if (ensure(&g.W4, &g.W4_cap, nW)) return -1;
     if (ensure(&g.Bt, &g.Bt_cap, (size_t)NG * kc)) return -1;
     const int panel = panel_width(NG);
     if (ensure(&g.T4, &g.T4_cap, (size_t)NG * panel)) return -1;
-    k_d2f<<<grid1(nA), 256, 0, g.st>>>(nA, At, g.A4);
     k_d2f<<<grid1(nW), 256, 0, g.st>>>(nW, g.W, g.W4);
     CK(cudaGetLastError());
     const cc one = make_cuComplex(1.f, 0.f), zero = make_cuComplex(0.f, 0.f);
-    for (int ie = 0; ie < nen; ie++) {
-      const cc *W4col = g.W4 + (size_t)rows * ie;
-      zc *chie = g.chi + (size_t)NG * NG * ie;
-      for (int r0 = 0; r0 < rows; r0 += kc) {
-        int nr = rows - r0 < kc ? rows - r0 : kc;
-        size_t nb = (size_t)NG * nr;
-        k_bt<<<grid1(nb), 256, 0, g.st>>>(nb, NG, g.A4, W4col, r0, g.Bt);
-        // A4 is NG by rows. Selecting rows of A4 yields a column
-        // panel after transposition. Its original stride remains NG.
-        for (int first = 0; first < NG; ) {
-          const int width = NG - first < panel ? NG - first : panel;
-          const size_t count = (size_t)NG * width;
-          CB(cublasCgemm(g.blas, CUBLAS_OP_N, CUBLAS_OP_T, NG, width, nr, &one, g.Bt, NG,
-                         g.A4 + (size_t)NG * r0 + first, NG, &zero, g.T4, NG));
-          k_addf2d<<<grid1(count), 256, 0, g.st>>>(count, g.T4, chie + (size_t)NG * first);
-          first += width;
+    for (int start = 0; start < rows; ) {
+      const int length = rows - start < batch ? rows - start : batch;
+      const size_t nA = (size_t)NG * length;
+      k_d2f<<<grid1(nA), 256, 0, g.st>>>(nA, At + (size_t)NG * start, g.A4);
+      CK(cudaGetLastError());
+      for (int ie = 0; ie < nen; ie++) {
+        const cc *W4col = g.W4 + (size_t)rows * ie + start;
+        zc *chie = g.chi + (size_t)NG * NG * ie;
+        for (int r0 = 0; r0 < length; ) {
+          const int nr = length - r0 < kc ? length - r0 : kc;
+          const size_t nb = (size_t)NG * nr;
+          k_bt<<<grid1(nb), 256, 0, g.st>>>(nb, NG, g.A4, W4col, r0, g.Bt);
+          // A4 is NG by length. Its rows become columns under transpose.
+          for (int first = 0; first < NG; ) {
+            const int width = NG - first < panel ? NG - first : panel;
+            const size_t count = (size_t)NG * width;
+            CB(cublasCgemm(g.blas, CUBLAS_OP_N, CUBLAS_OP_T, NG, width, nr, &one, g.Bt, NG,
+                           g.A4 + (size_t)NG * r0 + first, NG, &zero, g.T4, NG));
+            k_addf2d<<<grid1(count), 256, 0, g.st>>>(count, g.T4, chie + (size_t)NG * first);
+            first += width;
+          }
+          r0 += nr;
         }
       }
+      start += length;
     }
   }
   CK(cudaGetLastError());
