@@ -58,6 +58,17 @@ python3 util/scan_bands.py larger-model input.in next --bands 1000 1200 \
   --launcher "mpirun -np 2 --bind-to none"
 ```
 
+If you use an [external velocity table](README-velocity.md), export
+the full path in `RESPACK_VELOCITY_FILE` before each invocation.
+You can supply a larger table in a new file when extending the bands.
+The initial-band count, k stars, rotations, and **both** the kinetic and
+nonlocal elements for every earlier final band must remain byte-identical.
+The driver compares all these data at each irreducible point. It also
+checks the log to confirm that the executable enabled the requested
+velocity and static integration settings. A new manifest stores the
+file path for provenance, without making it part of the match. The
+driver and program themselves must stay the same between scan steps.
+
 ## What is reusable
 
 For fixed occupied states, projected subspace, dielectric sphere,

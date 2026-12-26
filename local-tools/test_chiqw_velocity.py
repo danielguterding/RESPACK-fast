@@ -17,14 +17,14 @@ from test_chiqw_bands import direct, fixture, scan, w4
 CHANGE = np.array([-.65, .05, .28])
 
 
-def write_table(source, path, wrong=False):
+def write_table(source, path, wrong=False, bands=10):
     """Kinetic reference in the synthetic basis and a known anisotropic change."""
     root = source/'dir-wfn'
     stars = [(1, 1)]+[(k, sign) for k in range(2, 15) for sign in (1, -1)]
     with path.open('wb') as out, (root/'dat.wfn').open('rb') as f, (root/'dat.kg').open() as indices:
         if f.read(12) != struct.pack('<iii', 4, 1, 4):
             raise ValueError('Unexpected fixture header')
-        out.write(struct.pack('<5i', 1, 10, 4, 14, len(stars)))
+        out.write(struct.pack('<5i', 1, bands, 4, 14, len(stars)))
         np.array(stars, dtype='<i4').tofile(out)
         np.array([sign*np.eye(3) for _, sign in stars], dtype='<f8').tofile(out)
         for _ in range(14):
@@ -33,6 +33,7 @@ def write_table(source, path, wrong=False):
             w = np.stack([np.concatenate(list(w4.chunks(f, count))) for _ in range(10)])
             # Lattice 2 pi I gives reciprocal vectors in integer units.
             p = np.einsum('jg,gd,ig->jid', w[:4], g, w.conj())
+            p = p[:, :bands]
             np.stack([p+int(wrong), p*CHANGE]).astype('<c16').tofile(out)
 
 
@@ -85,14 +86,43 @@ def main():
         template = (states/'input.in').read_text()
         reference = base/'original'
         direct(states, reference, program, launcher, template)
-        path = base/'velocity.bin'
+        path, small = base/'velocity.bin', base/'prefix.bin'
+        write_table(states, small, bands=6)
+        os.environ['RESPACK_VELOCITY_FILE'] = str(small.resolve())
+        scan.run(states, template, program, launcher, base/'lower', [6])
+        parent = base/'lower/b6'
         write_table(states, path)
         os.environ['RESPACK_VELOCITY_FILE'] = str(path.resolve())
-        scan.run(states, template, program, launcher, base/'shifted', [6, 10])
+        prefix = scan.velocity_hash(small, 14, 6)
+        if scan.velocity_hash(path, 14, 6) != prefix:
+            raise AssertionError('Changed prefix under a pure band extension')
+        original = path.read_bytes()
+        # Perturb one byte of the star table, a rotation, the first velocity,
+        # and the last shared component of band six at the last k.
+        for index in (20, 20+8*27, 20+80*27, len(original)-48*4-1):
+            changed = bytearray(original)
+            changed[index] ^= 1
+            path.write_bytes(changed)
+            if scan.velocity_hash(path, 14, 6) == prefix:
+                raise AssertionError(f'Ignored a shared byte at {index}')
+        changed = bytearray(original)
+        changed[-1] ^= 1
+        path.write_bytes(changed)
+        if scan.velocity_hash(path, 14, 6) != prefix:
+            raise AssertionError('Compared data outside the prefix')
+        path.write_bytes(original[:-1])
+        try:
+            scan.velocity_hash(path, 14, 6)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError('Accepted a short velocity table')
+        path.write_bytes(original)
+        scan.run(states, template, program, launcher, base/'shifted', [10], parent=parent)
         check(reference, base/'shifted/b10', 1.e-10)
         write_table(states, path, wrong=True)
         try:
-            scan.previous(base/'shifted/b6', states, template, program, 10)
+            scan.previous(parent, states, template, program, 10)
         except ValueError as exc:
             if 'Common states' not in str(exc):
                 raise

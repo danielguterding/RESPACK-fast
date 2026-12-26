@@ -83,6 +83,40 @@ def wave_hash(path, counts, n, prefix):
     return value.hexdigest()
 
 
+def velocity_hash(path, irreducible, prefix):
+    """Fingerprint exactly the prefix of a version 1 velocity table at every k.
+
+    Normalize the final-band extent, leaving the full star map, all rotations,
+    both operators and the entire initial-band extent in the comparison.
+    """
+    value = hashlib.sha256()
+    with path.open('rb') as f:
+        header = f.read(20)
+        require(len(header) == 20, 'Short velocity header')
+        version, n, m, k, total = struct.unpack('<5i', header)
+        require(version == 1 and 0 < prefix <= n and 0 < m <= n and
+                0 < k == irreducible <= total and
+                os.fstat(f.fileno()).st_size == 20+80*total+96*n*m*k,
+                'Invalid velocity dimensions or size')
+        value.update(struct.pack('<5i', version, prefix, m, k, total))
+
+        def include(size):
+            while size:
+                buf = f.read(min(size, 8 << 20))
+                require(buf, 'Truncated velocity data')
+                value.update(buf)
+                size -= len(buf)
+
+        include(80*total)
+        if n == prefix:
+            include(96*n*m*k)
+        else:
+            for _ in range(2*m*k):
+                include(48*prefix)
+                f.seek(48*(n-prefix), 1)
+    return value.hexdigest()
+
+
 def signature(root, template, program, prefix):
     wave, wan = root/'dir-wfn', root/'dir-wan'
     counts = numbers(wave/'dat.nkm', np.int64)
@@ -97,9 +131,10 @@ def signature(root, template, program, prefix):
                 if k.startswith('RESPACK_') or k == 'NVIDIA_TF32_OVERRIDE'}
     settings['RESPACK_BAND_SUM'] = '1'
     if settings.get('RESPACK_VELOCITY_FILE'):
-        velocity = Path(settings['RESPACK_VELOCITY_FILE'])
-        require(velocity.is_absolute(), 'Use an absolute velocity path')
-        settings['velocity_sha256'] = digest(velocity)
+        name = settings.pop('RESPACK_VELOCITY_FILE')
+        velocity = Path(name)
+        require(velocity.is_absolute() and not name.endswith(' '), 'Use an absolute velocity path')
+        settings['velocity_prefix_sha256'] = velocity_hash(velocity, len(counts), prefix)
     return dict(driver=digest(Path(__file__)), program=digest(program),
                 input=hashlib.sha256(band_input(template, prefix).encode()).hexdigest(),
                 settings=settings, files={str(f.relative_to(root)): digest(f) for f in files},
@@ -171,14 +206,22 @@ def step(root, template, program, launcher, parent, folder, end, shift_ef=None):
                        stdin=src, stdout=out, stderr=subprocess.STDOUT, check=True)
     # Stream verbose production logs rather than loading the pair list into RAM.
     finished = False
+    velocity = series = False
     output = []
     with log.open(errors='replace') as f:
         for line in f:
             if '#TOTAL TIME=' in line:
                 finished = True
+            if 'velocity: bands occupied irreducible full' in line:
+                velocity = True
+            if 'chi_fast: static tetrahedron series enabled' in line:
+                series = True
             if 'band_sum occupied skip count base' in line:
                 output.append(list(map(int, line.split()[-4:])))
     require(finished and len(output) == 1, f'No verified band sum in {log}')
+    require(velocity == ('velocity_prefix_sha256' in before['settings']) and
+            series == (before['settings'].get('RESPACK_STATIC_SERIES', '').rstrip() == '1'),
+            'MPI launch changed the requested velocity or tetrahedron settings')
     occ, skip, count, old = output[0]
     require(old == base and skip+count == end and 0 < occ < end, 'Unexpected band range')
     if reweight:
@@ -199,6 +242,7 @@ def step(root, template, program, launcher, parent, folder, end, shift_ef=None):
     result = dict(base=base, end=end, occupied=occ, skip=skip, count=count,
                   parent=str(parent) if parent else None, parent_sha256=parent_hash,
                   fermi=threshold(folder), reweight=reweight,
+                  velocity_file=os.environ.get('RESPACK_VELOCITY_FILE'),
                   signature=before, command=command, blocks=blocks(folder, end))
     with (folder/'band-sum.json').open('x') as out:
         json.dump(result, out, indent=2, allow_nan=False)

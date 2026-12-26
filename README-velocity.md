@@ -12,9 +12,9 @@ Leave the variable unset for the usual kinetic term alone. Use a
 fresh calculation directory. This option works with CPU or GPU pair
 densities and with either implementation of the kinetic head.
 It requires band-cRPA because this path excludes the separate
-intraband plasma term. If using the [band scanner](README-band-scan.md),
-supply a single table covering all cutoffs. The driver checks the
-file digest when saving and reading checkpoints.
+intraband plasma term. For a [band scan](README-band-scan.md), either supply a single table
+covering all cutoffs or extend the table together with the states.
+The driver checks the common data when saving and reading checkpoints.
 
 ## Physical input
 
@@ -87,11 +87,14 @@ python3 local-tools/test_chiqw_velocity.py build/cpu/src/chiqw/calc_chiqw \
 
 For CUDA or HIP give the corresponding executable and add `--gpu`.
 The synthetic test supplies different multiples of $p$ in each
-Cartesian direction and runs a band extension. If $D$ scales only
+Cartesian direction and extends a six-band velocity table to ten
+bands in a new file. If $D$ scales only
 the head component, the modified dielectric is $I+D(A-I)D$.
 The test independently inverts that expression, compares the
 three directional inverses and all finite momenta, and rejects
-altered input and incorrect kinetic elements. The maximum absolute
+altered input and incorrect kinetic elements. Byte checks cover the
+star map, rotations, both ends of the common band range and the
+unused suffix. A truncated file also fails. The maximum absolute
 difference over 16 blocks on two CPU ranks was below $7\times10^{-16}$.
 
 Added on 26 December 2026 on `gpu-screening` under GPLv3.
