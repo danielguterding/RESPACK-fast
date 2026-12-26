@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """An upper bound on the real interaction after any passive dielectric addition.
 
+For nonzero t require (1-t^2) Re B + 2t Im B >= 0 in place of Re B >= 0.
 Treat the inverse matrices, fields and positive weights as input data.
 The residual checks assume classical binary64 arithmetic. See README-w4-gpu.md.
 """
@@ -34,18 +35,25 @@ def fro(a, xp):
     return upper(s)
 
 
-def factor(x, xp):
-    """Find L and a positive d with H = (X+X^H)/2 >= L L^H + d I."""
+def factor(x, xp, tilt=0.):
+    """Lower factor and positive margin for (1-t^2) Re X - 2t Im X."""
+    tilt = float(tilt)
+    check(0. <= tilt < 1., 'Passivity tilt must be in [0,1)')
     n = len(x)
     check(x.shape == (n, n) and 0 < n <= 65536 and x.dtype == xp.complex128,
           'Expected a square complex128 inverse up to order 65536')
     size = fro(x, xp)
-    gamma = 32*n*U
+    gamma = (128 if tilt else 32)*n*U
     shift = 4*gamma*(1+sqrt(n)*size)
     h = xp.empty_like(x)
     for j in range(0, n, TILE):
         k = slice(j, j+TILE)
-        h[k] = .5*(x[k]+x[:, k].conj().T)
+        adj = x[:, k].conj().T
+        h[k] = .5*(x[k]+adj)
+        if tilt:
+            h[k] *= 1.-tilt*tilt
+            h[k] += (1j*tilt)*(x[k]-adj)
+        del adj
     i = xp.arange(n)
     h[i, i] -= shift
     context = nullcontext()
@@ -62,13 +70,13 @@ def factor(x, xp):
         error = hypot(error, fro(h[k]-l[k]@lt, xp))
     error = upper(error + gamma*(norm**2+size+sqrt(n)*shift))
     margin = (shift-error)/GUARD
-    check(margin > 0, 'Cannot verify a positive Hermitian part of this inverse')
-    return l, size, norm, margin, shift
+    check(margin > 0, 'Cannot verify a positive Hermitian part for this inverse and tilt')
+    return l, size, norm, margin, shift, tilt
 
 
 def response(x, chol, c, xp):
     """Bound the increase on all linear combinations of the columns of C."""
-    l, size, norm, margin, _ = chol
+    l, size, norm, margin, _, tilt = chol
     check(c.ndim == 2 and len(c) == len(x) and 0 < c.shape[1] <= 65536
           and c.dtype == xp.complex128, 'Invalid product fields')
     gamma = 32*len(x)*U
@@ -76,15 +84,18 @@ def response(x, chol, c, xp):
     xc = x@c
     center = c.conj().T@(xc-c)
     center_error = upper(gamma*(size+1)*b*b)
-    z = (-.5j)*(xc-(x.T@c.conj()).conj())
-    del xc
+    adj = (x.T@c.conj()).conj()
+    z = (-.5j)*(xc-adj)
+    if tilt:
+        z += (.5*tilt)*(xc+adj)
+    del xc, adj
     if xp is np:
         s = np.linalg.solve(l, z)
     else:
         from cupyx.scipy.linalg import solve_triangular
         s = solve_triangular(l, z, lower=True)
     t = fro(s, xp)
-    residual = upper(fro(z-l@s, xp)+gamma*(size*b+norm*t))
+    residual = upper(fro(z-l@s, xp)+gamma*((4 if tilt else 1)*size*b+norm*t))
     gram = s.conj().T@s
     increase = .5*(gram+gram.conj().T)
     error = upper(gamma*t*t+residual**2/margin)
@@ -104,12 +115,12 @@ class PassiveLimit:
         self.blocks = []
         self.count = 0
 
-    def add(self, x, fields, weight, *, head=None):
+    def add(self, x, fields, weight, *, head=None, tilt=0.):
         """One inverse, (phase-corrected product rows, sign) for each member."""
         xp, n = self.xp, self.n
         check(np.isfinite(weight) and weight > 0., 'Invalid star weight')
-        chol = factor(x, xp)
-        self.blocks.append(chol[-2:])
+        chol = factor(x, xp, tilt)
+        self.blocks.append(chol[-3:])
 
         def accumulate(c, scale, sign, optical):
             center, gain, ec, eg = response(x, chol, c, xp)
@@ -155,4 +166,4 @@ class PassiveLimit:
         return dict(passive_correction=tensor(self.center), passive_increase=tensor(self.gain),
                     passive_center_error_eV=ec, passive_increase_error_eV=eg,
                     passive_head_correction_eV=self.head, passive_head_increase_eV=self.head_gain,
-                    passive_margin=blocks[:, 0], passive_shift=blocks[:, 1])
+                    passive_margin=blocks[:, 0], passive_shift=blocks[:, 1], passive_tilt=blocks[:, 2])

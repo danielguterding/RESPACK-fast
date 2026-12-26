@@ -43,7 +43,7 @@ def wannier(root):
     return states, labels
 
 
-def direct_sum(root, states, labels, cutoff, *, maximum=False):
+def direct_sum(root, states, labels, cutoff, *, tilt=None):
     """Independent reciprocal convolution without an FFT, folding or W4 code."""
     # The fixture has cell 2 pi I, only identity and time reversal,
     # and a symmetric cubic 3^3 sampling grid. Store a zero halo so
@@ -73,9 +73,10 @@ def direct_sum(root, states, labels, cutoff, *, maximum=False):
             if data[:4] != tag or data[-4:] != tag:
                 raise ValueError('Different matrix format')
             block = np.frombuffer(data[4:-4], dtype='<c16').reshape(n, n, order='F')
-            if maximum:
+            if tilt is not None:
                 dielectric = np.linalg.inv(block)
-                block = np.linalg.inv(.5*(dielectric+dielectric.conj().T))
+                rotated = (1-1j*tilt)**2*dielectric
+                block = (1-1j*tilt)*np.linalg.inv(.5*(rotated+rotated.conj().T))
             kernel += block
         if iq == 1:
             kernel /= 3
@@ -144,20 +145,20 @@ def main():
             print(f'{name} vs direct convolution, maximum over 81 entries {err:.6g} eV')
         if np.max(abs(actual['W']-actual['V'])) <= 1.e-4:
             raise AssertionError('No screening change')
-        passive = w4.run(run, [3]*3, selection='3,1-2', batch=2, scratch=base,
-                         xp=xp, stream=True, passivity=True)
-        np.testing.assert_allclose(passive['W'], actual['W'], atol=1.e-11, rtol=0.)
-        # Cancel the anti-Hermitian part of every dielectric independently.
-        # This realizes the largest real response in matrix order.
-        optimum = direct_sum(run, data, labels, 1.64, maximum=True)['W'][idx]
-        def herm(t):
-            a = t.swapaxes(2, 3).reshape((9, 9))
+        def herm(tensor):
+            a = tensor.swapaxes(2, 3).reshape((9, 9))
             return .5*(a+a.conj().T)
-        slack = herm(passive['passive_increase']+passive['W']-optimum)
-        eigen = np.linalg.eigvalsh(slack)
-        if not -1.e-11 <= eigen[0] <= eigen[-1] < 1.e-9 or len(passive['passive_margin']) != 16:
-            raise AssertionError('Passivity limit inconsistent with independent inverse')
-        print('Passive limit vs direct optimum, eigenvalue range', eigen[0], eigen[-1])
+        for t in (0., 1/128):
+            passive = w4.run(run, [3]*3, selection='3,1-2', batch=2, scratch=base,
+                             xp=xp, stream=True, passivity=True, tilt=t)
+            np.testing.assert_allclose(passive['W'], actual['W'], atol=1.e-11, rtol=0.)
+            # Realize the exact upper limit in each dielectric block.
+            optimum = direct_sum(run, data, labels, 1.64, tilt=t)['W'][idx]
+            slack = herm(passive['passive_increase']+passive['W']-optimum)
+            eigen = np.linalg.eigvalsh(slack)
+            if not -1.e-11 <= eigen[0] <= eigen[-1] < 1.e-9 or len(passive['passive_margin']) != 16:
+                raise AssertionError('Passivity limit inconsistent with independent inverse')
+            print('Passive limit vs direct optimum, tilt', t, 'eigenvalue range', eigen[0], eigen[-1])
         print('Screening chain passed', args.backend, xp.__name__)
 
 

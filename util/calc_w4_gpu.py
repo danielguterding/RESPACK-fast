@@ -490,7 +490,7 @@ def contract_panels(star, denominator, rho, bare, correction, columns, xp):
     return head
 
 
-def passive_contract(stars, denominator, volume, rho, n, xp):
+def passive_contract(stars, denominator, volume, rho, n, xp, tilt=0.):
     """Use one full inverse at a time, keeping each optical direction separate."""
     from dataclasses import replace
     from passive_response import PassiveLimit
@@ -518,7 +518,7 @@ def passive_contract(stars, denominator, volume, rho, n, xp):
             axes += 1
         for path in star.blocks:
             a = inverse(replace(star, blocks=[path]), xp)
-            limit.add(a, fields, pref/count, head=head)
+            limit.add(a, fields, pref/count, head=head, tilt=tilt)
             del a
         del fields
         print(f'Checked passivity of star {iq} of {len(stars)}', flush=True)
@@ -579,11 +579,12 @@ def contract(stars, denominator, volume, rho, n, xp, *, dielectric_columns=0):
 
 
 def run(root, mesh, *, grid=None, selection=None, batch=1, scratch=None, allow_alias=False, xp=np,
-        stream=False, triangular=False, dielectric_columns=0, passivity=False):
+        stream=False, triangular=False, dielectric_columns=0, passivity=False, tilt=0.):
     mesh = np.asarray(mesh, dtype=np.int64)
     require(mesh.shape == (3,) and np.all(mesh >= 1) and batch >= 1, 'Invalid mesh or batch')
     require(isinstance(dielectric_columns, int) and dielectric_columns >= 0,
             'Dielectric panel width must be a nonnegative integer')
+    require(0. <= tilt < 1. and (not tilt or passivity), 'Use a tilt in [0,1) with --passivity')
     require(not (passivity and dielectric_columns), 'Passivity requires full dielectric matrices')
     stars, denominator, volume = geometry(root, mesh)
     shape, safe = fft_layout(stars, mesh, grid, allow_alias)
@@ -607,7 +608,7 @@ def run(root, mesh, *, grid=None, selection=None, batch=1, scratch=None, allow_a
             del f, order, scale
             clear(xp)
         if passivity:
-            values = passive_contract(stars, denominator, volume, rho, n, xp)
+            values = passive_contract(stars, denominator, volume, rho, n, xp, tilt)
         else:
             values = contract(stars, denominator, volume, rho, n, xp,
                               dielectric_columns=dielectric_columns)
@@ -635,6 +636,8 @@ def main():
                         help='Read one panel of this many inverse columns at a time (0 keeps full matrices)')
     parser.add_argument('--passivity', action='store_true',
                         help='Bound increases from passive additions at the same dielectric cutoff')
+    parser.add_argument('--passivity-tilt', type=float, default=0.,
+                        help='Assume (1-t^2) Re B + 2t Im B >= 0 for each addition B (0 <= t < 1)')
     parser.add_argument('--cpu', action='store_true', help='Use NumPy for small reference tests')
     args = parser.parse_args()
     require(not args.output.exists(), 'Choose a new output file')
@@ -644,7 +647,7 @@ def main():
     values = run(args.run, args.mesh, grid=args.grid, selection=args.orbitals, batch=args.batch,
                  scratch=args.scratch, allow_alias=args.allow_aliasing, xp=xp,
                  stream=args.stream_orbitals, triangular=args.triangular,
-                 dielectric_columns=args.dielectric_columns, passivity=args.passivity)
+                 dielectric_columns=args.dielectric_columns, passivity=args.passivity, tilt=args.passivity_tilt)
     with args.output.open('xb') as f:
         np.savez(f, **values)
     print('W[0,0,0,0] in eV', values['W'][0, 0, 0, 0])

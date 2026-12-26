@@ -266,6 +266,58 @@ class TestW4(unittest.TestCase):
             with self.assertRaises(np.linalg.LinAlgError):
                 w4.run(root, [1]*3, passivity=True)
 
+    def test_tilt_removes_scalar_absorption(self):
+        # If X=(1-it)h I, the tilted allowance vanishes for this t.
+        # Ordinary passivity permits a nonzero increase.
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            write_case(root)
+            a = (.625-.078125j)*np.eye(3, dtype=w4.Z)
+            for i in range(3):
+                (root/f'dir-eps/q001/dat.epsqw.{600+i}').write_bytes(record(a.tobytes(order='F')))
+            ordinary = w4.run(root, [1]*3, passivity=True)
+            rotated = w4.run(root, [1]*3, passivity=True, tilt=.125)
+            np.testing.assert_allclose(rotated['passive_tilt'], [.125]*3, atol=0., rtol=0.)
+            np.testing.assert_allclose(rotated['W'], ordinary['W'], atol=1.e-13, rtol=0.)
+            self.assertGreater(abs(ordinary['passive_increase']).max(), 1.e-3)
+            self.assertLess(abs(rotated['passive_increase']).max(), 1.e-23)
+            self.assertLess(rotated['passive_increase_error_eV'], 1.e-10)
+            for bad in (-.01, np.nan, np.inf, 1.):
+                with self.assertRaisesRegex(ValueError, 'tilt'):
+                    w4.run(root, [1]*3, passivity=True, tilt=bad)
+            with self.assertRaisesRegex(ValueError, 'tilt'):
+                w4.run(root, [1]*3, tilt=.125)
+
+    def test_tilt_nonnormal(self):
+        import passive_response as pr
+        rng = np.random.default_rng(95286)
+        def rnd():
+            return rng.normal(size=(11, 11))+1j*rng.normal(size=(11, 11))
+        def herm(a):
+            return .5*(a+a.conj().T)
+        def positive():
+            m = rnd()
+            return m@m.conj().T/11
+        for t in (1.e-7, 1/128, .3127, .95):
+            a = np.eye(11)+positive()+1j*positive()
+            x = np.linalg.inv(a)
+            c = rnd()[:, :8]
+            chol = pr.factor(x, np, tilt=t)
+            center, gain, ec, eg = pr.response(x, chol, c, np)
+            def slack(y):
+                return np.linalg.eigvalsh(gain-herm(c.conj().T@(y-x)@c))
+            # The maximum under the tilted hypothesis alone can be
+            # realized by a change on the boundary of that half-plane.
+            d = herm((1-1j*t)**2*a)
+            optimum = (1-1j*t)*np.linalg.inv(d)
+            e = slack(optimum)
+            self.assertGreaterEqual(e[0], -eg)
+            self.assertLess(abs(e).max(), 1.e-7)
+            for b in (positive(), 1j*positive(), (1-.5j*(1-t*t)/t)*positive()):
+                self.assertGreaterEqual(slack(np.linalg.inv(a+b))[0], -eg)
+        with self.assertRaises(np.linalg.LinAlgError):
+            pr.factor((1+3j)*np.eye(2), np, tilt=.5)
+
     def test_passive_residuals(self):
         # The trial solve may be bad. The residual must cover the entire
         # omitted term even when the solver returns a zero vector.

@@ -274,6 +274,66 @@ complex phases and time reversal. The
 independent dense inversions and direct reciprocal sums at the
 attainable maximum.
 
+### Using the sign of the absorptive response
+
+An upper bound under passivity alone permits a purely imaginary
+change of either sign. More information about the sign can reduce
+this allowance. For example, an additional transition with positive
+gap $\Delta$ and nonnegative broadening $\eta$ has a weight
+$1/(\Delta-i\eta)$ in the first quadrant. If all the added terms
+are nonnegative multiples of such weights times Hermitian positive
+semidefinite matrices, **both** Hermitian parts
+$\mathcal H(B)$ and $\mathcal K(B)=(B-B^\dagger)/(2i)$ are positive
+semidefinite. The following option then applies.
+
+```bash
+python3 util/calc_w4_gpu.py run local-tilted.npz --mesh 3 3 3 \
+    --orbitals 1-4 --passivity --passivity-tilt 0.0078125
+```
+
+The exact hypothesis for $0\le t<1$ is
+$$
+ T_t(B)=(1-t^2)\mathcal H(B)+2t\mathcal K(B)\succeq 0 .
+$$
+The option `--passivity-tilt` sets $t$ and `passive_tilt` records it
+for each block. Zero gives ordinary passivity. For a nonzero tilt
+the hypothesis differs from passivity. Check it for the sign
+convention and numerical response being used. The program can
+check the starting matrices, but cannot check future additions.
+A small positive tilt may help when the inverse has negative
+imaginary part on the charge of interest. For a scalar inverse
+$h(1-it)$ with $h>0$ the tilted allowance vanishes. Different
+charges can favor different tilts. When several hypotheses apply,
+one may take the smallest upper bound **on the quadratic form for
+each charge**. Taking entrywise minima of tensors is invalid.
+
+To prove the bound, take $A=X^{-1}$ and define
+$M=(1-t^2)H-2tK=X^\dagger T_t(A)X$. Require $M\succ0$.
+With $D=T_t(A+B)\succeq T_t(A)$ and $Y=(A+B)^{-1}$,
+$$
+ (Y-(1-it)D^{-1})^\dagger D (Y-(1-it)D^{-1})
+ =(1+t^2)\big[D^{-1}-\mathcal H(Y)\big].
+$$
+This follows by expansion using
+$Y^\dagger D Y=(1-t^2)\mathcal H(Y)-2t\mathcal K(Y)$.
+It gives
+$$
+ \mathcal H(Y)-H \preceq T_t(A)^{-1}-H
+ = (K+tH)M^{-1}(K+tH).
+$$
+For the last identity apply the same square to $Y=X$, using
+$M-(1-it)X^\dagger=(i-t)(K+tH)$. The largest real part under
+$T_t(B)\succeq0$ alone is attained at
+$Y=(1-it)T_t(A)^{-1}$. Indeed this gives $T_t(B)=0$. This
+extremizer need not satisfy any further conditions imposed on $B$.
+
+The implementation replaces $H$ by $M$ in the factor check and
+$Z$ by $(K+tH)C$ in the triangular solve. It multiplies the factor
+rounding coefficient and the $\|X\|\|C\|$ term of the solve allowance
+by four to cover both matrix components, their weighted sum and
+the rounded $1-t^2$. The chosen tilt is the actual binary64 value.
+The cost remains one Cholesky factor per inverse.
+
 ## Conventions and verification
 
 The supercell Fourier index for a Bloch coefficient is $mG+mq$
