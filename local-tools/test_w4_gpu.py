@@ -241,6 +241,102 @@ class TestW4(unittest.TestCase):
                 for name in ('V', 'W', 'screened_head_eV'):
                     np.testing.assert_allclose(value[name], ref[name], atol=2.e-13, rtol=0.)
 
+    def test_passive_optical(self):
+        # The average is real. Using only the average in the increase
+        # calculation would incorrectly bound a strictly positive change by zero.
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            c, _ = write_case(root)
+            ident = np.eye(3, dtype=w4.Z)
+            for i, t in enumerate((-1, 0, 1)):
+                x = (.6+.3j*t)*ident
+                (root/f'dir-eps/q001/dat.epsqw.{600+i}').write_bytes(record(x.tobytes(order='F')))
+            values = w4.run(root, [1]*3, selection='2,1', stream=True, passivity=True)
+            v = direct(c[::-1], ident)
+            # Supremum per axis is .6 + (.3 t)^2/.6, then average the three.
+            np.testing.assert_allclose(values['W'], .6*v, atol=2.e-13, rtol=0.)
+            np.testing.assert_allclose(values['passive_correction'], -.4*v, atol=2.e-13, rtol=0.)
+            np.testing.assert_allclose(values['passive_increase'], .1*v, atol=4.e-12, rtol=0.)
+            self.assertAlmostEqual(values['passive_head_increase_eV'], .1*values['bare_head_eV'], 11)
+            self.assertEqual(len(values['passive_margin']), 3)
+            self.assertTrue(np.all(values['passive_margin'] > 0.))
+            with self.assertRaisesRegex(ValueError, 'full dielectric'):
+                w4.run(root, [1]*3, passivity=True, dielectric_columns=1)
+            (root/'dir-eps/q001/dat.epsqw.601').write_bytes(record((-ident).tobytes()))
+            with self.assertRaises(np.linalg.LinAlgError):
+                w4.run(root, [1]*3, passivity=True)
+
+    def test_passive_residuals(self):
+        # The trial solve may be bad. The residual must cover the entire
+        # omitted term even when the solver returns a zero vector.
+        from unittest.mock import patch
+        import passive_response as pr
+        a = np.array([[.7-.06j, .11+.04j], [.03-.08j, .45+.02j]], complex)
+        c = np.array([[1., .125j], [-.5+.2j, .375]], complex)
+        chol = pr.factor(a, np)
+        h = (a+a.conj().T)/2
+        k = (a-a.conj().T)/(2j)
+        z = k@c
+        exact = z.conj().T@np.linalg.solve(h, z)
+        with patch.object(np.linalg, 'solve', return_value=np.zeros_like(z)):
+            _, gain, _, error = pr.response(a, chol, c, np)
+            self.assertGreater(np.linalg.eigvalsh(exact-gain)[-1], 1.e-3)
+            self.assertLess(np.linalg.eigvalsh(exact-gain)[-1], error)
+        with patch.object(np.linalg, 'cholesky', return_value=np.eye(2, dtype=complex)):
+            with self.assertRaisesRegex(ValueError, 'positive Hermitian part'):
+                pr.factor(a, np)
+        for bad in (a.real, np.full_like(a, np.nan), np.full_like(a, 1.e110)):
+            with self.assertRaises(ValueError):
+                pr.factor(bad, np)
+
+    def test_passive_star(self):
+        # Compare with explicit inverses after adding a skew-Hermitian part
+        # that attains the upper limit, and after strictly passive changes.
+        def herm(a):
+            return .5*(a+a.conj().T)
+        def pairs(t):
+            return t.swapaxes(2, 3).reshape((9, 9))
+        rng = np.random.default_rng(763552)
+        def draw(n):
+            return rng.normal(size=(n, n))+1j*rng.normal(size=(n, n))
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            write_case(root)
+            stars, _, volume = w4.geometry(root, np.ones(3, dtype=int))
+            g = rng.integers(-4, 5, size=(11, 3))
+            keep = np.array([0, 1, 3, 4, 5, 6, 9])
+            q = np.array([1, 0, 0])
+            group = [w4.Member(q*s, np.diag([1, -1, 1]), s, -q, np.array([1, 1, 0]))
+                     for s in (1, -1)]
+            stars.append(w4.Star(q, group, g, np.ones(11), keep, [root/'inverse']))
+            rho = (rng.normal(size=(9, 25))+1j*rng.normal(size=(9, 25)))/10
+            cases = {}
+            def write(path, a):
+                path.write_bytes(record(np.linalg.inv(a).astype(w4.Z).tobytes(order='F')))
+            for star in stars:
+                for path in star.blocks:
+                    n = len(star.keep)
+                    u = draw(n)
+                    a = np.eye(n)+u@u.conj().T/n+.5j*herm(draw(n))
+                    write(path, a)
+                    cases[path] = a
+            ref = w4.contract(stars, 3, volume, rho, 3, np)
+            val = w4.passive_contract(stars, 3, volume, rho, 3, np)
+            np.testing.assert_allclose(val['W'], ref['W'], rtol=0., atol=1.e-13)
+            for label in ('center', 'increase'):
+                self.assertTrue(0. < val['passive_'+label+'_error_eV'] < 1.e-8)
+            estimate = pairs(val['passive_increase'])
+            self.assertLess(np.max(abs(estimate-estimate.conj().T)), 1.e-13)
+            for t in (0., .0001, .1, 1., 10.):
+                for path, a in cases.items():
+                    u = draw(len(a))
+                    write(path, herm(a) + t*(u@u.conj().T+1j*herm(draw(len(a)))))
+                new = w4.contract(stars, 3, volume, rho, 3, np)
+                diff = estimate-herm(pairs(new['W']-ref['W']))
+                self.assertGreater(np.linalg.eigvalsh(diff)[0], -val['passive_increase_error_eV'])
+                if t == 0.:
+                    self.assertLess(np.linalg.norm(diff), 1.e-9)
+
     def test_selection(self):
         np.testing.assert_array_equal(w4.select('3-4,1', 4), [2, 3, 0])
         for bad in ['0', '5', '3-2', '1-3,3']:

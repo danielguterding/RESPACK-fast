@@ -136,6 +136,144 @@ orbitals the full matrix algorithm may use less memory. Check with
 a smaller case first. The archive records the requested width as
 `dielectric_columns`.
 
+## Can more bands undo a decrease?
+
+Use `--passivity` for an upper bound on **any increase** in the real
+self-interaction of a charge. This includes a single orbital, a
+difference of densities and coherent sums of orbital products. Keep
+the dielectric sphere, density fields, occupations, exclusions, mesh
+and all previously included transition weights fixed. The added
+dielectric response must have a positive semidefinite Hermitian part.
+The test gives no small bound on a possible further decrease.
+
+```bash
+python3 util/calc_w4_gpu.py run local-limit.npz --mesh 3 3 3 \
+    --orbitals 1-4 --passivity
+```
+
+Read the tensor as a matrix with row $(i,j)$ and column $(l,k)$.
+For example, the following limits the increase in the self-interaction
+of the normalized difference of the first two densities.
+
+```python
+import numpy as np
+with np.load("local-limit.npz", allow_pickle=False) as d:
+    n = len(d["orbitals"])
+    v = np.zeros((n, n))
+    v[0, 0], v[1, 1] = 1/np.sqrt(2), -1/np.sqrt(2)
+    c = v.ravel()
+    def form(t):
+        m = t.swapaxes(2, 3).reshape(n*n, n*n)
+        return np.vdot(c, m @ c).real
+    gain = form(d["passive_increase"])
+    print("upper increase in eV", gain + d["passive_increase_error_eV"]*np.vdot(c, c).real)
+```
+
+The same bound works for every complex coordinate vector $c$ with
+this matrix convention. It bounds quadratic forms. It gives no
+monotonicity rule for individual off-diagonal entries. Use
+`passive_correction` to evaluate the finite correction to the bare
+interaction. Allow an extra `passive_center_error_eV` times $\|c\|^2$
+when using that correction as the starting point. The returned `V`
+and `W` use the ordinary tensor conventions. The two error scalars
+cover the dielectric contractions on the supplied data. Computing a
+new scalar quadratic form also involves rounding.
+
+This mode needs full matrices. Allow space for the inverse, its
+Hermitian part, the Cholesky factor, a copy of the adjoint, solver
+workspace and the products of one star. The calculation works with
+`--stream-orbitals` and `--triangular`. It rejects `--dielectric-columns`,
+more than 256 orbitals, dielectric blocks above order 65536, more
+than one million terms or failure to establish a positive margin.
+A failure can occur for a positive but ill-conditioned matrix.
+
+### Exact limit for a passive addition
+
+Write $\mathcal H(A)=(A+A^\dagger)/2$, $X=\epsilon^{-1}=H+iK$,
+$H=\mathcal H(X)\succ0$ and $K=K^\dagger$. For
+$\mathcal H(B)\succeq 0$ in the **dielectric** matrix, put
+$Y=(X^{-1}+B)^{-1}$. Then
+$$
+ 0\prec\mathcal H(Y)
+ \preceq \mathcal H(X^{-1}+B)^{-1}
+ \preceq \mathcal H(X^{-1})^{-1}
+ = H + K H^{-1}K.
+$$
+Indeed, $\mathcal H(X^{-1})=X^{-\dagger}HX^{-1}$. Invert
+and multiply out to obtain the last identity. Applying the same
+identity to $Y$ proves the first inequality from above. Equality
+at the upper end is possible for $B=\mathcal H(X^{-1})-X^{-1}$.
+Such a purely anti-Hermitian change need not be available from
+physical transitions. For an added sum of outer products with
+nonnegative real parts of the weights the required sign follows
+term by term. Verify that sign for the integration method and
+occupation rule in use. Recomputing a different low-energy
+spectrum can invalidate the premise.
+
+For the product columns $C$ in one dielectric frame the increase
+is thus bounded by $Z^\dagger H^{-1}Z$ for $Z=KC$. Keep the
+three Gamma inverses separate through this step. Opposite
+anti-Hermitian parts can cancel in the average of the inverses while
+each direction permits an increase. The spherical head uses a
+single unit vector at $G=0$ and its result multiplies the squared
+trace of the orbital coefficients. Positive weights, transposition
+for reversed stars and the sum over directions preserve matrix order.
+
+### Checking the contractions
+
+The [calculation](util/passive_response.py) finds a triangular
+factor $L$ and checks $H\succeq LL^\dagger+dI$ with $d>0$.
+For any trial $S$ and $R=Z-LS$,
+$$
+ Z^\dagger H^{-1}Z\preceq S^\dagger S+R^\dagger R/d.
+$$
+The block matrix with diagonal blocks $H$ and the right side,
+and upper right block $Z$, is positive semidefinite. Subtract the
+Gram matrix of the stacked blocks $(L,S^\dagger)$ to see this.
+Take a triangular solve as a trial. The code returns the Hermitian
+part of its computed Gram matrix, with a separate allowance
+including $\|R\|_F^2/d$. Even a poor solve is assessed by its
+fresh residual. The positive shift can make the bound slightly
+larger than the exact limit.
+
+For each inverse of order $p$, set $u=2^{-53}$ and $\gamma=32pu$.
+Norm symbols in the following estimates denote Frobenius norms.
+Use the saved `passive_shift` $\sigma$ to form the trial factor of
+$H-\sigma I$. Subtract from $\sigma$ the measured norm of
+$H-\sigma I-LL^\dagger$ and an allowance
+$\gamma(\|L\|^2+\|X\|+\sqrt p\,\sigma)$ to obtain a lower margin.
+The code reduces it further and saves it in `passive_margin`.
+The residual allowance is $\gamma(\|X\|\|C\|+\|L\|\|S\|)$.
+For the Gram matrix and $C^\dagger(X-I)C$ use respectively
+$\gamma\|S\|^2$ and $\gamma(\|X\|+1)\|C\|^2$.
+
+These arithmetic estimates assume ordinary binary64 operations,
+rounding to nearest, classical complex dot products and no overflow.
+For a real component there are $2p$ products and at most $2p$
+additions along a summation path. Bounding the two components by
+the sum of product magnitudes gives a normwise coefficient below
+$8pu$ for one matrix product. The stated $\gamma$ covers two
+products and the elementary sums and differences. The code
+inflates measured norms and absolute error estimates by $1.0001$
+and adds $10^{-130}$, with magnitudes limited by range checks.
+Each norm tile contains at most $512\cdot65536$ entries, so even
+sequential summation of squares accumulates a relative error below
+$10^{-7}$ in the normal range. The tiny absolute guard covers
+underflow. For $m$ terms allow $32(m+1)u$ times the sum of weighted
+matrix norms for scaling and accumulation. The trace form contributes
+the extra factor $n$ since $|\mathrm{tr}\,v|^2\le n\|v\|_F^2$.
+
+The inputs here are the actual complex inverse matrices,
+phase-corrected product columns and positive floating-point weights.
+These checks do not enclose errors in those inputs, basis truncation,
+the FFT, the bare tensor or the underlying band calculation. The
+[unit tests](local-tools/test_w4_gpu.py) include a corrupted factor,
+an intentionally useless solve, opposite optical absorption,
+complex phases and time reversal. The
+[full chain test](local-tools/test_screening_chain.py) compares with
+independent dense inversions and direct reciprocal sums at the
+attainable maximum.
+
 ## Conventions and verification
 
 The supercell Fourier index for a Bloch coefficient is $mG+mq$
@@ -169,6 +307,8 @@ reciprocal rewinds, subrecord handling, the grid guard and the
 orbital order. They also compare both streamed and triangular products
 with direct ordered FFTs on complex data and exercise incomplete panels,
 different continuation boundaries and reversed stars in the contraction.
+The [passivity option](#can-more-bands-undo-a-decrease) is tested separately
+for matrix order and contraction errors.
 
 Added 26 December 2026 on `gpu-screening` under GPLv3. The utility
 and its NumPy tests are in `util/calc_w4_gpu.py` and

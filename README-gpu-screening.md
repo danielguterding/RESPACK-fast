@@ -14,7 +14,9 @@ smaller dielectric cutoffs with one GPU. Use a
 [matrix-free probe](README-probe-eps.md) to check a larger dielectric
 cutoff for selected interactions. For increasing band limits,
 [reuse the static band sum](README-band-scan.md) and compute just the
-additional transitions. For [small Fermi-level changes](README-band-scan.md#changing-the-fermi-level),
+additional transitions. To bound how far later bands can reverse a
+measured decrease, [check passivity](README-w4-gpu.md#can-more-bands-undo-a-decrease)
+on the final inverse. For [small Fermi-level changes](README-band-scan.md#changing-the-fermi-level),
 update only transitions touching partially occupied bands. The
 [occupation utility](README-band-scan.md#matching-the-occupation-rule)
 computes a shift for the requested electron count.
