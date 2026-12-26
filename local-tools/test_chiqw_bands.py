@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'util'))
 import calc_w4_gpu as w4
 import scan_bands as scan
 import reduce_eps_gpu as schur
+import tetra_shift
 
 
 def record(f, data):
@@ -151,6 +152,17 @@ def main():
             ref = base/f'direct-shift{end}'
             direct(full, ref, program, launcher, scan.band_input(scan.shift_input(template, .45), end))
             compare(ref, shifted/f'b{end}', 1.e-10)
+        # A shift derived from the exact linear occupation count. Keep the
+        # same partial band, verify the level used by the executable, then
+        # compare all inverses with a fresh calculation at that level.
+        counts = tetra_shift.run(full, [3, 3, 3], 7)
+        offset = counts['shift_ef_eV']
+        adjusted = base/'balanced'
+        scan.run(full, old_input, program, launcher, adjusted, [8], parent, shift_ef=offset)
+        if abs(scan.threshold(adjusted/'b8')['hartree']-counts['balanced']['mu_Ha']) > 1.e-15:
+            raise AssertionError('The balanced threshold was not used')
+        direct(short, base/'direct-count', program, launcher, scan.shift_input(template, offset))
+        compare(base/'direct-count', adjusted/'b8', 1.e-10)
         # Reuse the shifted checkpoint for a second shift in the opposite direction.
         last = shifted/'b10'
         scan.run(full, (last/'input.in').read_text(), program, launcher, base/'back',

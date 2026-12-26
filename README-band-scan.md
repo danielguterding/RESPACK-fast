@@ -171,6 +171,63 @@ and performs the dielectric inversions. Subtracting nearby weights
 can lose relative precision in a very small change. Compare against
 a fresh calculation at one or more endpoints.
 
+## Matching the occupation rule
+
+A Fermi level obtained with smearing can give a different electron
+count with RESPACK's linear tetrahedra. Use `tetra_shift.py` to
+evaluate the tetrahedron count at fixed **input eigenvalues** before starting
+an expensive GPU scan. The utility reports the electron number at
+the supplied level, the absolute `shift_ef` for the target filling
+and the count after applying it. It makes no change to the input
+files, charge density, eigenvalues or orbitals.
+
+For example, for scalar bands representing seven electrons per
+primitive cell on a Gamma-centered $3\times3\times3$ mesh, use
+
+```bash
+python3 util/tetra_shift.py model --mesh 3 3 3 --electrons 7 --report count.json
+```
+
+Set `shift_ef` to the reported `shift_ef_eV` for a fresh calculation.
+It already includes the conversion with 27.21151 eV per Hartree
+used in `config.h`. To [update a checkpoint](#changing-the-fermi-level)
+with unchanged partial bands, use
+
+```bash
+delta=$(python3 util/tetra_shift.py model --mesh 3 3 3 --electrons 7 --shift-only)
+python3 util/scan_bands.py model scan/b600/input.in balanced --bands 600 \
+  --parent scan/b600 --shift-ef="$delta" --program build/cuda/src/chiqw/calc_chiqw \
+  --launcher "mpirun -np 2 --bind-to none"
+```
+
+Skip the update if the shift is unchanged. Check the actual
+`dir-sum/fermi` against `balanced.mu_Ha`. This is a count for the
+full **scalar band spectrum** with two spin states per band, before
+any cRPA exclusions. Supply the number of electrons represented
+by those bands. There must be a completely empty band above the
+supplied and new levels. In a gap the utility preserves a supplied
+interior level, otherwise it takes the midpoint. It rejects a
+fractional filling in a flat band when no threshold gives the
+requested count.
+
+The script expands irreducible stars using the lattice and symmetry
+files. It divides each periodic grid cell into six tetrahedra about
+the shortest reciprocal diagonal and sums their volumes strictly
+below the level, using the same choice of vertex ordering as
+`ttrhdrn_mkidx`. With two vertices on each side the occupied region
+is the union of three tetrahedra. The formulas use only crossing
+edges, so equal energies on one side present no division by zero.
+If diagonals tie, floating-point choices can matter. The JSON
+includes the counts for other nearly shortest diagonals at the
+chosen threshold and the program warns if those counts differ.
+Check the diagonal before using such a shift. The density of the
+starting calculation can still depend on its smearing width.
+
+Run `python3 local-tools/test_tetra_shift.py` for volume, gap, partial
+band, flat level and symmetry tests. With gfortran the test also
+compares the occupations to `ttct` on three grid shapes using a
+temporary copy of the native module with the routine made public.
+
 ## Limits and verification
 
 * Use scalar states, ordered occupations and the standard RESPACK
@@ -202,8 +259,9 @@ Use the CUDA executable with `--gpu` for GPU screening. Add
 $3^3$ example with one partially filled band. It compares all 16
 dielectric blocks with direct calculations after two band extensions
 and two cutoff reductions. It also checks a Fermi shift followed by
-another band extension and a shift back. It tests rejection of changed
+another band extension, a shift back and a new level from the electron
+count. It tests rejection of changed
 occupation classes, an altered wave function at the last k point and
-corrupt checkpoints. On two CPU ranks the seven maximum differences
+corrupt checkpoints. On two CPU ranks the nine maximum differences
 were below $5\times10^{-16}$.
 Added 26 December 2026 on `gpu-screening` under GPLv3.

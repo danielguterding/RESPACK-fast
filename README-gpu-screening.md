@@ -13,7 +13,9 @@ in the tensor step. For cutoff scans,
 smaller dielectric cutoffs with one GPU. For increasing band limits,
 [reuse the static band sum](README-band-scan.md) and compute just the
 additional transitions. For [small Fermi-level changes](README-band-scan.md#changing-the-fermi-level),
-update only transitions touching partially occupied bands.
+update only transitions touching partially occupied bands. The
+[occupation utility](README-band-scan.md#matching-the-occupation-rule)
+computes a shift for the requested electron count.
 For band-cRPA with a nonlocal potential, [read external velocity
 matrix elements](README-velocity.md) for the zero-momentum response.
 For nearly equal gaps there is an optional [static tetrahedron
