@@ -83,7 +83,10 @@ def compare(reference, split, limit):
         y = matrix(split/ref.relative_to(reference))
         if x.shape != y.shape:
             raise AssertionError('Incompatible block size')
-        largest = max(largest, float(abs(x-y).max()))
+        delta = float(abs(x-y).max())
+        if not np.isfinite(delta):
+            raise AssertionError(f'Nonfinite dielectric comparison in {ref}')
+        largest = max(largest, delta)
     print(f'{split.name} vs direct, maximum over {len(paths)} blocks {largest:.6g}', flush=True)
     if not 0 <= largest < limit:
         raise AssertionError('Band sum does not reproduce the direct calculation')
@@ -155,6 +158,17 @@ def main():
                     raise
             else:
                 raise AssertionError('Accepted a change in occupation class')
+
+        if os.environ.get('RESPACK_STATIC_SERIES') == '1':
+            if 'static tetrahedron series enabled' not in (parent/'log.chiqw').read_text():
+                raise AssertionError('Series mode inactive')
+            try:
+                direct(full, base/'dynamic', program, launcher, template.replace('Num_freq_grid=1', 'Num_freq_grid=2'))
+            except subprocess.CalledProcessError:
+                if 'static series requires' not in (base/'dynamic/log').read_text():
+                    raise
+            else:
+                raise AssertionError('Accepted dynamic frequencies for static integration')
 
         # Rebuild a second pair of smaller spheres independently. Compare
         # against all three Gamma files and every nonzero momentum.

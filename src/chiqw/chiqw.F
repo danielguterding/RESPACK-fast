@@ -1018,6 +1018,7 @@
      + flg_fast,FermiEnergy,band_min,band_max)
       call velocity_begin(comm_glb,myrank_glb,flg_fast,
      + flg_cRPA_band,N_CALC_BAND,N_occ,Nk_irr,numirr,trs)
+      call chi_fast_series(comm_glb,myrank_glb,flg_fast,nen,delt)
       if(myrank_glb.eq.MPI_io_rank)then 
        write(6,*)'N_occ=',N_occ 
        write(6,*)'N_vir=',N_vir  

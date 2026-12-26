@@ -638,8 +638,12 @@
 !    use calc. Both signs are summed before the vertex weights are added
 !    to xo. Work arrays are automatic (on the stack: -fstack-arrays).
       subroutine ttrhdrn_chi0_pm(dmna,dmnr,n1,n2,n3,imt1
-     $                          ,e1,e2,f1,f2,delt,ne,em,ca1,xo)
+     $                          ,e1,e2,f1,f2,delt,ne,em,ca1,xo,static)
       use m_tetrahedron_soa, only: calc0_soa
+      use m_static_gap, only: static_gap
+      logical, intent(in), optional :: static
+      logical :: series
+      complex(8) :: weights(4)
       real(8), intent(in) :: dmna,dmnr
       integer, intent(in) :: n1,n2,n3,imt1(nvtx,n1*n2*n3*ndiv)
       complex(8), intent(in) :: e1(n1*n2*n3),e2(n1*n2*n3)
@@ -655,6 +659,10 @@
       real(8) :: emr(ne),emi(ne),xr(ne,4),xi(ne,4),wk(ne,12)
       integer, parameter :: ia1(4)=(/1,2,3,4/),nmax=99
       real(8) :: dwgt(4,4,nmax),dvol(nmax)
+      series=.false.
+      if(present(static))series=static
+      if(series.and.(ne.ne.1.or.em(1).ne.(0.d0,0.d0)))
+     $  error stop 'static series requires zero frequency'
       emr=dble(em); emi=dimag(em)
       do i1=1,n1*n2*n3*ndiv
         dwgt(:,:,1)=0.d0; do i2=1,4; dwgt(i2,i2,1)=1.d0; end do
@@ -665,6 +673,16 @@
           do i4=1,4
             ggk(i4)=-dcmplx(sum((ee2-ee1)*dwgt(:,i4,i3)),-delt)
           end do
+! At zero frequency the two signs give equal contributions.
+! Keep both Fermi cuts and the original vertex map.
+          if(series)then
+            call static_gap(-dble(ggk),delt,weights)
+            do i4=1,4; do i5=1,4
+              xo(1,imt1(i5,i1))=xo(1,imt1(i5,i1))
+     $         -2.d0*dvol(i3)*weights(i4)*dwgt(i5,i4,i3)
+            end do; end do
+            cycle
+          endif
           xr=0.d0; xi=0.d0
           do isg=1,2
             dsg=dble(3-2*isg)

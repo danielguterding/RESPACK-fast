@@ -14,6 +14,8 @@ additional transitions. For [small Fermi-level changes](README-band-scan.md#chan
 update only transitions touching partially occupied bands.
 For band-cRPA with a nonlocal potential, [read external velocity
 matrix elements](README-velocity.md) for the zero-momentum response.
+For nearly equal gaps there is an optional [static tetrahedron
+integral](README-static-series.md) with a series remainder bound.
 
 | Setting | Operation | Requirements |
 |---|---|---|

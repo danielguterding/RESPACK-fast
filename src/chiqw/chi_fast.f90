@@ -44,7 +44,8 @@ module m_chi_fast
   private
   public :: chi_fast_init, chi_fast_pairs, chi_gpu_inverse
   logical, protected, public, save :: gpu_inverse = .false.
-  logical, save :: gpu_head = .false.
+  logical, save :: gpu_head = .false., static_series = .false.
+  public :: chi_fast_series
 
   integer, save :: n1 = 0, n2 = 0, n3 = 0, ngrid = 0, ldg = 0
   type(c_ptr), save :: plan_bw = c_null_ptr, plan_fw = c_null_ptr
@@ -163,6 +164,34 @@ module m_chi_fast
 contains
 
   !---------------------------------------------------------------------------------------------
+  subroutine chi_fast_series(comm, rank, fast, nf, eta)
+    use mpi, only: MPI_Bcast, MPI_LOGICAL, MPI_SUCCESS
+    integer, intent(in) :: comm, rank, fast, nf
+    real(8), intent(in) :: eta
+    integer :: stat
+    character(8) :: flag
+    static_series = .false.
+    if (rank == 0) then
+      call get_environment_variable('RESPACK_STATIC_SERIES', flag, status=stat)
+      if (stat /= 0 .and. stat /= 1) error stop 'chi_fast: invalid RESPACK_STATIC_SERIES'
+      select case (flag)
+      case ('1')
+        static_series = .true.
+      case ('', '0')
+        continue
+      case default
+        error stop 'chi_fast: RESPACK_STATIC_SERIES must be 0 or 1'
+      end select
+    end if
+    call MPI_Bcast(static_series, 1, MPI_LOGICAL, 0, comm, stat)
+    if (stat /= MPI_SUCCESS) error stop 'chi_fast: MPI_Bcast failed'
+    if (static_series) then
+      if (fast /= 1 .or. nf /= 1 .or. .not. (eta > 0.d0)) &
+        error stop 'chi_fast: static series requires flg_fast=1, one frequency and positive broadening'
+      if (rank == 0) write(*,'(a)') ' chi_fast: static tetrahedron series enabled'
+    end if
+  end subroutine
+
   subroutine chi_fast_init(nx, ny, nz, mem_mb, lverbose, lgemm_sp, lgpu, lfft_sp)
     integer, intent(in) :: nx, ny, nz
     real(8), intent(in) :: mem_mb
@@ -1278,13 +1307,13 @@ contains
           ! both signs (dsgn=+1,-1) in one pass, vectorised log ratios (m_tetrahedron_fast)
           xow = zzero
           ca1 = zzero
-          call ttrhdrn_chi0_pm(dmna, dmnr, nkb1, nkb2, nkb3, imt1, e1, e2, Ef, Ef, delt, nen, em, ca1, xow)
+          call ttrhdrn_chi0_pm(dmna, dmnr, nkb1, nkb2, nkb3, imt1, e1, e2, Ef, Ef, delt, nen, em, ca1, xow, static_series)
           if (band_sum_shift) then
             ! Reuse the density products. Only the Fermi cuts differ.
             prior = zzero
             ca1 = zzero
             call ttrhdrn_chi0_pm(dmna, dmnr, nkb1, nkb2, nkb3, imt1, e1, e2, &
-                                  parent_fermi, parent_fermi, delt, nen, em, ca1, prior)
+                                  parent_fermi, parent_fermi, delt, nen, em, ca1, prior, static_series)
             xow = xow - prior
           end if
           do ik = 1, NTK
