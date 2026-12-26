@@ -46,6 +46,62 @@ runs once per irreducible point. Avoid an MPI launcher around the probe.
   and exits with code 2 if this precision is missed. A small radius
   can accompany a large physical change.
 
+## General orbital products
+
+To probe a real charge built from several orbitals, supply a Hermitian
+coefficient matrix $C$ in the full order of `dat.wan`. The tested
+charge and its interaction are
+
+$$
+ \rho_C(r)=\sum_{ij}C_{ij}\overline{w_i(r)}w_j(r),\qquad
+ Q(C)=\operatorname{Re}\sum_{ijkl} C_{ij} W_{ijkl} C_{kl}.
+$$
+
+The convention agrees with the index order of
+[the four-index tensor](README-w4-gpu.md). For complex orbitals the
+location of each conjugation matters. The charge is real, can have
+either sign, and has net weight $\operatorname{tr}C$. The spherical
+term scales as $(\operatorname{tr}C)^2$. Trace zero removes that term.
+No normalization of $C$ is applied.
+
+For example, to probe $\operatorname{Re}(\overline{w_1}w_2)$ for a
+directory with six Wannier orbitals, create a NumPy file and run
+
+```bash
+python3 - <<'PY'
+import numpy as np
+c = np.zeros((6, 6))
+c[0, 1] = c[1, 0] = 0.5
+np.save('transition.npy', c)
+PY
+python3 util/probe_eps_gpu.py scan/b800 transition.json \
+  --mesh 3 3 3 --cutoff 16 --density-matrix transition.npy \
+  --iterations 8 --gcr 3 --stream-orbitals --scratch "$PWD"
+```
+
+For real orbitals this tests the exchange integral $W_{1221}$. For
+the imaginary part of the transition product use complex coefficients
+$C_{12}=-i/2$ and $C_{21}=i/2$. A normalized diagonal matrix
+$C=I/\sqrt{n}$ probes the collective density of $n$ orbitals. Use zero
+rows and columns to restrict that choice to a subset. Keep the matrix
+in full Wannier order. These are external fields. Changing them does
+not change any cRPA exclusion.
+
+Use one finite, nonzero, numeric, exactly Hermitian `.npy` array.
+The calculation converts it to complex double precision. Omit
+`--orbital` and `--contrast` in this mode. The report includes the
+file digest and the charge. As with all probes, the requested
+half-width is in absolute units, so scaling $C$ by a factor $b$
+scales the interval by $b^2$ for the same trials.
+
+Only nonzero rows require orbital grids. With `--stream-orbitals`
+the grids are kept on scratch and the density and overlaps are
+accumulated in tiles. The device must still fit a single supercell
+grid with FFT workspace and the separate response stage. The
+regression test rephases all three synthetic orbitals and compares
+both a complex Hermitian example and a trace-zero transition with
+explicit tensor contractions.
+
 ## Reading the results
 
 All interaction values and interval endpoints are in eV. Compare
@@ -184,8 +240,8 @@ velocity table. The probe reads the [static series](README-static-series.md)
 choice from the scan manifest. Keep the whole scan point and its
 linked inputs intact.
 
-The device must hold the selected supercell orbitals during density
-construction. The response stage needs a final-state frame for one
+By default the device holds the selected supercell orbitals during
+density construction. Use `--stream-orbitals` for larger sets. The response stage needs a final-state frame for one
 irreducible k, the initial states, grid vectors for the star and the
 small inverse or a panel of its columns. Reduce `--batch` to lower
 the initial-state FFT workspace. Use `--dielectric-columns N` to read

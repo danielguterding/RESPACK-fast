@@ -7,12 +7,14 @@ and its adjoint on one GPU or with NumPy. No inverse at the larger
 cutoff is assembled. Report numerical residual intervals in eV.
 """
 import argparse
+from contextlib import ExitStack
 from dataclasses import replace
 import json
-from math import prod
+from math import fsum, prod
 from pathlib import Path
 import shutil
 import sys
+import tempfile
 import time
 
 import numpy as np
@@ -23,26 +25,73 @@ from scan_bands import digest
 from static_response import Model, Response
 
 
-def density(model, shape, orbital, contrast, xp):
-    """Fourier coefficients of one real diagonal density, or a normalized difference."""
-    use = [orbital] if contrast is None else [orbital, contrast]
-    require(all(type(i) is int and 1 <= i <= model.nw for i in use)
-            and len(set(use)) == len(use), 'Supply distinct, one-based orbital numbers')
-    f, _ = w4.orbitals(model.path/'dir-wan/dat.wan', model.stars, model.mesh, shape,
-                       ','.join(map(str, use)), xp)
-    err = float(xp.max(abs((f@f.conj().T)/prod(shape)-xp.eye(len(use)))))
+def read_density(path, count):
+    """Load a single NumPy array in the full Wannier order. No implicit symmetrization."""
+    with path.open('rb') as f:
+        require(f.read(6) == b'\x93NUMPY', 'Need a single .npy density matrix')
+        f.seek(0)
+        data = np.load(f, allow_pickle=False)
+        require(not f.read(1) and data.shape == (count, count) and data.dtype.kind in 'fiuc',
+                'Wrong density size or type')
+    c = np.array(data, dtype=np.complex128)
+    require(np.isfinite(c).all() and np.array_equal(c, c.conj().T) and np.any(c != 0.),
+            'Expected a finite nonzero Hermitian density matrix')
+    return c
+
+
+def mixture(f, c, size, xp):
+    """Evaluate f(r)^* C f(r) and the overlap in contiguous grid tiles."""
+    n = len(c)
+    gram = xp.zeros((n, n), dtype=xp.complex128)
+    real = xp.empty(size, dtype=xp.float64)
+    coeff = xp.asarray(c)
+    tile = max(1, (1 << 21)//n)
+    for begin in range(0, size, tile):
+        sl = slice(begin, min(size, begin+tile))
+        y = f[:, sl]
+        if isinstance(f, np.memmap):
+            y = xp.asarray(np.ascontiguousarray(y))
+        gram += y@y.conj().T
+        real[sl] = xp.sum(y.conj()*(coeff@y), axis=0).real
+        del y
+    err = float(xp.max(abs(gram/size-xp.eye(n))))
+    return real, err
+
+
+def density(model, shape, orbital, contrast, xp, *, matrix=None, stream=False, scratch=None):
+    """Fourier coefficients of one real diagonal, contrast or Hermitian product density."""
+    if matrix is None:
+        use = [orbital] if contrast is None else [orbital, contrast]
+        require(all(type(i) is int and 1 <= i <= model.nw for i in use)
+                and len(set(use)) == len(use), 'Supply distinct, one-based orbital numbers')
+        c = np.ones((1, 1)) if contrast is None else np.diag([1., -1.])/np.sqrt(2.)
+    else:
+        active = np.flatnonzero(np.any(matrix != 0., axis=1))
+        use = active+1
+        c = matrix[np.ix_(active, active)]
+    charge = fsum(float(a) for a in c.diagonal().real)
+    norm = float(np.sum(abs(c)))
+    require(0 < norm < np.inf and np.isfinite(charge*charge), 'Invalid coefficient scale')
+    with ExitStack() as stack:
+        disk = stack.enter_context(tempfile.TemporaryFile(dir=scratch)) if stream else None
+        f, _ = w4.orbitals(model.path/'dir-wan/dat.wan', model.stars, model.mesh, shape,
+                           ','.join(map(str, use)), xp, stream=disk, scratch=scratch)
+        if matrix is not None or stream:
+            real, err = mixture(f, c, prod(shape), xp)
+        else:
+            err = float(xp.max(abs((f@f.conj().T)/prod(shape)-xp.eye(len(use)))))
+            real = xp.abs(f[0])**2
+            if contrast is not None:
+                real -= xp.abs(f[1])**2
+                real /= np.sqrt(2.)
+        del f
     require(err < 1.e-7, 'Bad external orbital normalization')
-    real = xp.abs(f[0])**2
-    if contrast is not None:
-        real -= xp.abs(f[1])**2
-        real /= np.sqrt(2.)
-    del f
     rho = xp.fft.fftn(real.reshape(shape)).ravel()/prod(shape)
-    require(abs(complex(rho[0].item())-int(contrast is None)) < 2.e-7, 'Wrong charge')
-    return host(xp, rho), err
+    require(abs(complex(rho[0].item())-charge) < 2.e-7*norm, 'Wrong charge')
+    return host(xp, rho), err, charge
 
 
-def fields(model, iq, op, rho, shape, charged):
+def fields(model, iq, op, rho, shape, charge):
     """External column per star arm. The spherical head is a separate measurement."""
     star = model.stars[iq]
     pref = w4.EV*4*np.pi/(model.volume*len(model.zone))
@@ -55,8 +104,8 @@ def fields(model, iq, op, rho, shape, charged):
         v = (f[op.keep]*m.phase(star.g[op.keep], model.den))
         columns.append(v.conj() if m.reversal == 1 else v)
         factors.append(pref)
-    if op.gamma and charged:
-        head = w4.EV*(2/np.pi)*(6*np.pi**2/(model.volume*len(model.zone)))**(1/3)
+    if op.gamma and charge:
+        head = charge**2*w4.EV*(2/np.pi)*(6*np.pi**2/(model.volume*len(model.zone)))**(1/3)
         v = np.zeros(len(op.keep), complex)
         v[op.zero] = 1.
         bare += head
@@ -239,10 +288,13 @@ def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0):
                 source_interval_correction_eV=small['interval_correction_eV'])
 
 
-def run(root, mesh, cutoff, program, *, orbital=1, contrast=None, q=None, iterations=3,
+def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, iterations=3,
+        density_matrix=None, stream_orbitals=False,
         goal_meV=.01, source_tolerance=1.e-5, batch=16, scratch=None, velocity=None,
         dielectric_columns=0, gcr=0, xp=np):
     tic = time.perf_counter()
+    require(density_matrix is None or (orbital is None and contrast is None),
+            'Choose orbital labels or a density matrix')
     model = Model(root, mesh, velocity)
     require(model.source_cutoff <= cutoff <= model.maximum and type(iterations) is int and 0 <= iterations
             and 0 <= goal_meV < np.inf and 0 <= source_tolerance < np.inf
@@ -256,7 +308,15 @@ def run(root, mesh, cutoff, program, *, orbital=1, contrast=None, q=None, iterat
     command = Path(program).resolve(strict=True)
     identity = digest(command)
     print(f'Product grid {shape}, transition grid {grid}, {model.n} bands', flush=True)
-    rho, error = density(model, shape, orbital, contrast, xp)
+    matrix = matrix_hash = None
+    if density_matrix is not None:
+        density_matrix = Path(density_matrix)
+        matrix_hash = digest(density_matrix)
+        matrix = read_density(density_matrix, model.nw)
+    elif orbital is None:
+        orbital = 1
+    rho, error, charge = density(model, shape, orbital, contrast, xp, matrix=matrix,
+                                 stream=stream_orbitals, scratch=scratch)
     clear(xp)
     blocks = []
     total = np.zeros(6)
@@ -264,7 +324,7 @@ def run(root, mesh, cutoff, program, *, orbital=1, contrast=None, q=None, iterat
     for iq in ids:
         star = model.stars[iq]
         op = Response(model, iq, cutoff, grid, batch, command, scratch, xp)
-        bare, x, scales = fields(model, iq, op, rho, shape, contrast is None)
+        bare, x, scales = fields(model, iq, op, rho, shape, charge)
         directions = []
         total += bare
         for axis in range(len(star.blocks)):
@@ -278,6 +338,8 @@ def run(root, mesh, cutoff, program, *, orbital=1, contrast=None, q=None, iterat
         blocks.append(dict(q=iq+1, members=len(star.members), source_order=len(op.low),
                            order=len(op.keep), bare_eV=bare, directions=directions))
         del op, x
+    if density_matrix is not None:
+        require(matrix_hash == digest(density_matrix), 'Density matrix changed during probe')
     require(model.verify() == model.fingerprints and digest(command) == identity, 'Inputs changed during probe')
     bare, old, old_lo, old_hi, lo, hi = map(float, total)
     require(np.isfinite(total).all() and old_lo <= old_hi and lo <= hi, 'Invalid total')
@@ -288,6 +350,7 @@ def run(root, mesh, cutoff, program, *, orbital=1, contrast=None, q=None, iterat
                 probe_sha256=digest(Path(__file__)), action_sha256=digest(Path(__file__).with_name('static_response.py')),
                 gcr_restart=gcr, max_updates=iterations, dielectric_columns=dielectric_columns,
                 bands=model.n, occupied=model.occ, source_Ry=model.source_cutoff, target_Ry=float(cutoff),
+                density_matrix_sha256=matrix_hash, charge=charge, streamed_orbitals=stream_orbitals,
                 orbital=orbital, contrast=contrast, external_overlap_error=error, blocks=blocks,
                 bare_eV=bare, source_eV=old, source_interval_eV=[old_lo, old_hi], interval_eV=[lo, hi],
                 change_eV=[lo-old_hi, hi-old_lo], change_vs_saved_eV=[lo-old, hi-old],
@@ -302,7 +365,9 @@ def main():
     parser.add_argument('output', type=Path, help='New JSON report')
     parser.add_argument('--mesh', nargs=3, type=int, required=True)
     parser.add_argument('--cutoff', required=True, type=float, help='Larger dielectric cutoff in Ry')
-    parser.add_argument('--orbital', type=int, default=1, help='One-based Wannier orbital')
+    parser.add_argument('--orbital', type=int, help='One-based Wannier orbital (default 1)')
+    parser.add_argument('--density-matrix', type=Path, help='Hermitian coefficients in full Wannier order (.npy)')
+    parser.add_argument('--stream-orbitals', action='store_true', help='Keep supercell orbitals on scratch')
     parser.add_argument('--contrast', type=int, help='Subtract this orbital density and divide by sqrt(2)')
     parser.add_argument('--q', type=int, help='One irreducible point only, numbered from one')
     parser.add_argument('--iterations', type=int, default=3, help='Maximum updates after the initial probe')
@@ -314,7 +379,7 @@ def main():
     parser.add_argument('--dielectric-columns', type=int, default=0, help='Stream the small inverse in panels')
     parser.add_argument('--weights', default='calc_chiqw_weights', help='Path or program name of the weight helper')
     parser.add_argument('--velocity', type=Path, help='Relocated external table with the same prefix')
-    parser.add_argument('--scratch', type=Path, help='Temporary weight storage')
+    parser.add_argument('--scratch', type=Path, help='Temporary weight and orbital storage')
     parser.add_argument('--numpy', action='store_true', help='Use the NumPy reference backend')
     args = parser.parse_args()
     require(not args.output.exists(), 'Choose a new report path')
@@ -325,6 +390,7 @@ def main():
     else:
         import cupy as xp
     doc = run(args.source, args.mesh, args.cutoff, program, orbital=args.orbital, contrast=args.contrast,
+              density_matrix=args.density_matrix, stream_orbitals=args.stream_orbitals,
               q=args.q, iterations=args.iterations, goal_meV=args.goal_mev, source_tolerance=args.source_tolerance,
               batch=args.batch, scratch=args.scratch, velocity=args.velocity,
               dielectric_columns=args.dielectric_columns, gcr=args.gcr, xp=xp)

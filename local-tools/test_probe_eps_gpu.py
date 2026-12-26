@@ -182,6 +182,56 @@ def dense_check(small, large, program, xp, panels):
         print(f'Contrast {contrast}: direct {target:.14g} eV in [{lo:.14g}, {hi:.14g}] eV', flush=True)
 
 
+def check_density(small, large, helper, folder, xp):
+    """Use non-real orbitals to distinguish C from its transpose."""
+    path = folder/'density.npy'
+    matrices = [np.array([[.25, .25j, .125], [-.25j, -.125, .5], [.125, .5, .75]]),
+                np.array([[0., 0., .5], [0., 0., 0.], [.5, 0., 0.]])]
+    for bad in (np.eye(4), np.zeros((3, 3)), np.full((3, 3), np.nan), np.tril(np.ones((3, 3)))):
+        np.save(path, bad)
+        try:
+            probe.read_density(path, 3)
+        except ValueError:
+            continue
+        raise AssertionError('Accepted malformed density matrix')
+    # Both checkpoints link to the same external basis. Rephase that
+    # basis only in the private synthetic folder. The projector is unchanged.
+    wan = small/'dir-wan/dat.wan'
+    assert wan.samefile(large/'dir-wan/dat.wan')
+    original = wan.read_bytes()
+    data = bytearray(original)
+    off = 12
+    while off < len(data):
+        size, = struct.unpack_from('<i', data, off)
+        assert size > 0 and size % 48 == 0
+        item = np.frombuffer(data, dtype='<c16', offset=off+4, count=size//16).reshape(3, -1)
+        item *= np.array([1., 1j, .6+.8j])[:, None]
+        off += size+8
+    try:
+        wan.write_bytes(data)
+        a, b = [w4.run(root, [3]*3, xp=np) for root in (small, large)]
+        for stream, c in zip((True, False), matrices):
+            np.save(path, c)
+            doc = probe.run(small, [3]*3, 2.71, helper, density_matrix=path, stream_orbitals=stream,
+                            iterations=4, goal_meV=1.e-7, dielectric_columns=3, gcr=2, batch=3, xp=xp)
+
+            def form(t, z=c):
+                return np.einsum('ij,ijkl,kl', z, t, z).real
+
+            old, target = form(a['W']), form(b['W'])
+            if stream:
+                assert abs(old-form(a['W'], c.conj())) > 1.e-5
+            assert doc['charge'] == c.trace().real and doc['goal_reached']
+            assert abs(doc['bare_eV']-form(a['V'])) <= 1.e-12
+            assert abs(doc['source_eV']-old) <= 1.e-12
+            lo, hi = doc['change_eV']
+            assert lo-1.e-12 <= target-old <= hi+1.e-12
+            print(f'Matrix with charge {doc["charge"]}: dense change {target-old:.14g} eV '
+                  f'in [{lo:.14g}, {hi:.14g}] eV', flush=True)
+    finally:
+        wan.write_bytes(original)
+
+
 def check_refinement(low, helper, xp):
     """A degraded saved inverse must not set the precision of the difference."""
     f = low/'dir-eps/q002/dat.epsqw.600'
@@ -262,6 +312,7 @@ def main():
         low = base/'low/b10'
         dense_check(low, base/'high/b10', helper, xp, 3)
         check_refinement(low, helper, xp)
+        check_density(low, base/'high/b10', helper, base, xp)
         # Expected refusals. The source files are private to this temporary directory.
         for file in (table, states/'dir-wan/dat.umat', states/'dir-wfn/dat.wfn'):
             original = file.read_bytes()
