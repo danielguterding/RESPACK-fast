@@ -122,6 +122,9 @@ The external density and the transition products use a grid large
 enough to exclude periodic wraparound into the retained Fourier
 components. The bare term uses the same wave-function sphere in both
 calculations. A reference from an earlier, coarser FFT may differ.
+Set [`RESPACK_FFT_GRID=padded`](README-gpu-screening.md#excluding-fft-aliasing-in-transition-densities)
+when **generating** the source with `calc_chiqw` to exclude this error
+in the source transition products.
 The initial primal and adjoint residuals **restricted to the original
 sphere** must agree with the saved inverse to `--source-tolerance`
 (default `1e-5`, relative to the small field norm with a `1e-14` floor).

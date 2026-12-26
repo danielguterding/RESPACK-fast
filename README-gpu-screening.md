@@ -31,6 +31,7 @@ integral](README-static-series.md) with a series remainder bound.
 | `RESPACK_GPU_GEMM=fp64` | Accumulate the weighted polarizability directly in complex double precision. | CUDA or HIP with ZGEMM |
 | `RESPACK_GPU_INVERSE=1` | Invert each dielectric block with pivoted complex double precision LU and check the full inverse defect. | CUDA with cuSOLVER |
 | `RESPACK_GPU_COLUMNS=1024` | [Limit temporary matrix widths](#column-panels-for-large-static-blocks) during mixed BLAS products, copy-back and CUDA inversion. | CUDA or HIP for staging, CUDA 12 or later for panel solves |
+| `RESPACK_FFT_GRID=padded` | [Exclude wraparound](#excluding-fft-aliasing-in-transition-densities) in the transition products. | CPU, CUDA or HIP |
 
 ## Build and run
 
@@ -64,6 +65,85 @@ variables to restore the parent branch behaviour. For HIP, leave
 `RESPACK_GPU_INVERSE` unset. The fused RDNA2 path avoids BLAS. The new
 head calculation requires a supported rocBLAS target and `blas` or
 `fp64` on those GPUs. An incompatible request stops with a diagnostic.
+
+## Excluding FFT aliasing in transition densities
+
+Set `export RESPACK_FFT_GRID=padded` before launching `calc_chiqw`
+to exclude periodic wraparound into **every retained dielectric
+component**. This option works for the reference and fast CPU paths
+and for the GPU paths. It acts before creating any FFT plans.
+The setting on world rank zero is broadcast to all ranks. Leave it
+unset or use `legacy` to reproduce the original grid choice. That
+choice can represent individual states while aliasing their products.
+
+For a fixed grid use, for example, `RESPACK_FFT_GRID=90x90x90`.
+Each dimension must be a positive integer with up to five decimal
+digits and factors 2, 3 and 5 only. RESPACK rejects a requested grid
+if its work arrays overflow the native integer indices or if the
+support test cannot establish sufficient separation. A failed
+separation test may be conservative. Check available memory before
+increasing a grid. The real-space workspace per state scales as the
+product of the three dimensions. This setting only changes the FFT of
+the **screening** calculation. The external Wannier products in
+[the four-index contraction](README-w4-gpu.md) have a separate grid,
+which must also cover the bare Coulomb sphere. Changing the FFT cannot
+supply absent bands, plane waves or dielectric vectors.
+
+### Integer support test
+
+Let $G_j$ and $G_i$ be wave indices at $k$ and $k'$ respectively,
+with $k+q=k'+s$ in reciprocal coordinates. The code samples
+$\overline{I}J$ at $-L$, with the index of $I$ shifted by $-s$.
+An incorrect Fourier contribution on grid $n$ would require
+
+$$
+ D=G_j-G_i+s+L=\operatorname{diag}(n)m,\qquad
+ m\in\mathbb Z^3\setminus\{0\}.
+$$
+
+For each integer normal $u$ the extrema of $u^TD$ are sums of
+individual extrema over the actual wave and dielectric index lists.
+Take both signs, all $k,q$ and the MPI maximum across q groups to
+bound $|u^TD|$ by $h(u)$. Three coordinate normals give a box $d$.
+The grid has to cover the individual lists without collisions and
+satisfy $2n_i>d_i$ on every axis. This leaves 13 possible nonzero
+$m$ up to sign, with entries in $\{-1,0,1\}$. Exclude each by the
+box or by the strict inequality
+
+$$
+ |u^T\operatorname{diag}(n)m|>h(u).
+$$
+
+For a skew lattice, useful normals come from $B^TB\operatorname{diag}(n_0)m$
+with reciprocal columns $B$ and starting grid $n_0$. These vectors
+are scaled to maximum absolute component 4096 and rounded once.
+Only the proposal uses floating point. The bounds and final comparisons
+are integer operations. The automatic choice starts at the original
+grid enlarged to cover the individual lists. If any test fails, advance
+each axis still within the box to the next supported length. This
+terminates by the time the grid exceeds the whole box. It need not
+find the cheapest grid.
+
+The log records the original dimensions, individual-list minima,
+box spans, all 13 shifts with normals and bounds, and the final grid.
+[Band scans](README-band-scan.md) check the inequalities again and
+record them in `band-sum.json`.
+
+### Testing an aliased example
+
+```bash
+python3 local-tools/test_transition_grid.py build/cpu/src/chiqw/calc_chiqw \
+  --launcher "mpirun -np 2 --bind-to none" --two-groups
+```
+
+Build `calc_chiqw_weights` alongside `calc_chiqw`. For CUDA or HIP
+pass the corresponding binary and `--backend cuda` or `--backend hip`.
+The fixture has a genuine collision $3-(-3)+2=8$. It checks the
+inverse and its adjoint on all 16 blocks against an independent
+larger-grid operator and compares the padded calculation with another
+rectangular grid. A second fixture checks that the projected bounds
+allow an $8^3$ grid even though each coordinate span reaches 9.
+The tests also cover invalid sizes and changed band-scan settings.
 
 ## What changes during the calculation
 
@@ -302,6 +382,7 @@ Modified 26 December 2026 on top of `gpu`, under the same GPLv3 license.
 The kernels and device selection are in `src/chiqw/chi_gpu.cu`,
 `chi_gpu_screening.h`, `gpu_api.h` and `eps_gpu.cu`. The bindings,
 dispatch, checks and scheduling are in `chi_fast.f90`, `chiqw.F`,
-`eps_async.f90`, `invZGE.F90` and `chi_gpu_stub.c` in the same directory.
+`transition_grid.f90`, `eps_async.f90`, `invZGE.F90` and
+`chi_gpu_stub.c` in the same directory.
 Its `CMakeLists.txt` links cuSOLVER in CUDA builds and provides
 `local-tools/check_gpu_screening.c` as an optional test.

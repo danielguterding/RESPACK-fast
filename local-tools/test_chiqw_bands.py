@@ -26,24 +26,26 @@ def record(f, data):
     f.write(tag + data + tag)
 
 
-def fixture(root, bands=10, gpu=False):
+def fixture(root, bands=10, gpu=False, skew=False):
     """Make an artificial 3 x 3 x 3 cut with a partially occupied fourth band."""
     wave, wan = root/'dir-wfn', root/'dir-wan'
     wave.mkdir(parents=True)
     wan.mkdir()
     points = [p for p in product((-1, 0, 1), repeat=3) if p >= tuple(-v for v in p)]
     q = np.array(points)/3.
-    np.savetxt(wave/'dat.lattice', 2*np.pi*np.eye(3))
+    # Rows of the real-space lattice, with reciprocal columns in b.
+    b = np.linalg.cholesky(.5*(np.eye(3)+1.)).T if skew else np.eye(3)
+    np.savetxt(wave/'dat.lattice', 2*np.pi*np.linalg.inv(b))
     (wave/'dat.bandcalc').write_text('9.11\n0.0\n0.0\n')
     (wave/'dat.symmetry').write_text('1\n1\n1 0 0 0 1 0 0 0 1\n0 0 0\n')
     np.savetxt(wave/'dat.sample-k', q, header=str(len(q)), comments='')
-    g = np.array(list(product(range(-3, 4), repeat=3)))
+    g = np.array(list(product(range(-4, 5), repeat=3)))
     counts, levels = [], []
     with (wave/'dat.wfn').open('wb') as f, (wave/'dat.kg').open('w') as out:
         record(f, struct.pack('<i', 1))
         for index, k in enumerate(q):
             rng = np.random.default_rng(index+1)
-            shell = g[np.sum((g+k)**2, axis=1) < 9.11]
+            shell = g[np.sum(((g+k)@b.T)**2, axis=1) < 9.11]
             out.write(str(len(shell))+'\n')
             np.savetxt(out, shell, fmt='%d')
             counts.append(len(shell))

@@ -31,6 +31,7 @@ the [CUDA build](README-gpu-screening.md), run
 ```bash
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
 export RESPACK_GPU_HEAD=1 RESPACK_GPU_INVERSE=1
+export RESPACK_FFT_GRID=padded
 python3 util/scan_bands.py model input.in scan --bands 400 600 800 \
   --program build/cuda/src/chiqw/calc_chiqw --launcher "mpirun -np 2 --bind-to none"
 ```
@@ -99,6 +100,13 @@ checks the occupation ranges, projected-band limits, q list and zero
 frequency. Its internal `RESPACK_BAND_SUM=1` switch is set by the
 driver. Use the driver for the input checks. Asynchronous inversion
 is disabled during a scan.
+
+The optional [transition grid check](README-gpu-screening.md#excluding-fft-aliasing-in-transition-densities)
+in the example verifies that FFT wraparound cannot enter the retained
+dielectric sphere. The driver replays the reported integer inequalities
+and the automatic choice. Each manifest includes these values under
+`transition_grid` or stores `null` for the legacy grid. Keep the same
+setting throughout a scan, including Fermi-level reweighting.
 
 ## Avoiding an apparent plateau at high band counts
 

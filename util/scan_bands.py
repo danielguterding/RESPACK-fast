@@ -7,6 +7,7 @@ the parent susceptibility before use. Save a manifest only on success.
 """
 import argparse
 import hashlib
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -183,6 +184,66 @@ def excitation_window(root, end, occ, fields):
                 excluded_pairs=skipped, final_bands=final, excluded_final_bands=empty)
 
 
+def transition_grid(request, records):
+    """Replay the native integer inequalities and the automatic grid choice."""
+    mode = request.rstrip()
+    if mode in ('', 'legacy'):
+        require(not records, 'Unexpected transition FFT padding')
+        return None
+
+    def rows(name, n, length):
+        data = [list(map(int, x[len(name):].split())) for x in records if x.startswith(name+' ')]
+        require(len(data) == n and all(len(r) == length for r in data),
+                f'Missing or duplicate transition FFT record {name}')
+        return data
+
+    require(len(records) == 16, 'Incomplete transition FFT check')
+    dimensions, = rows('legacy base', 1, 6)
+    legacy, base = dimensions[:3], dimensions[3:]
+    span, = rows('box spans', 1, 3)
+    fft, = rows('selected', 1, 3)
+    projections = rows('projection', 13, 7)
+    shifts = sorted(list(x) for x in product((-1, 0, 1), repeat=3) if x > (0, 0, 0))
+    require(sorted(r[:3] for r in projections) == shifts and
+            all(max(map(abs, r[3:6])) == 4096 and r[6] >= 0 for r in projections),
+            'Invalid transition FFT projections')
+    require(min(legacy+base+fft) > 0 and min(span) >= 0 and max(legacy+base+span+fft) <= 99999
+            and 2*(fft[0]+1)*(fft[1]+1)*(fft[2]+1) < 2**31, 'Invalid transition FFT dimensions')
+
+    def smooth(n):
+        for p in (2, 3, 5):
+            while n % p == 0:
+                n //= p
+        return n == 1
+
+    def aligned(n):
+        while not smooth(n):
+            n += 1
+        return n
+
+    def safe(grid):
+        if any(n < b or 2*n <= d for n, b, d in zip(grid, base, span)):
+            return False
+        for row in projections:
+            alias = [n*m for n, m in zip(grid, row[:3])]
+            if any(abs(x) > d for x, d in zip(alias, span)):
+                continue
+            if abs(sum(x*y for x, y in zip(alias, row[3:6]))) <= row[-1]:
+                return False
+        return True
+
+    require(all(smooth(n) for n in fft) and safe(fft), 'Unsafe transition FFT dimensions')
+    if mode == 'padded':
+        grid = [aligned(max(m, b)) for m, b in zip(legacy, base)]
+        while not safe(grid):
+            grid = [aligned(n+1) if n <= d else n for n, d in zip(grid, span)]
+        require(fft == grid, 'Unexpected padded grid')
+    else:
+        require(re.fullmatch(r'\d{1,5}x\d{1,5}x\d{1,5}', mode)
+                and list(map(int, mode.split('x'))) == fft, 'MPI launch changed RESPACK_FFT_GRID')
+    return dict(legacy=legacy, base=base, box_spans=span, projections=projections, selected=fft)
+
+
 def threshold(folder):
     path = folder/'dir-sum/fermi'
     value = float(path.read_text())
@@ -234,7 +295,7 @@ def step(root, template, program, launcher, parent, folder, end, shift_ef=None):
     # Stream verbose production logs rather than loading the pair list into RAM.
     finished = False
     velocity = series = False
-    output, windows = [], []
+    output, windows, records = [], [], []
     with log.open(errors='replace') as f:
         for line in f:
             if '#TOTAL TIME=' in line:
@@ -243,6 +304,8 @@ def step(root, template, program, launcher, parent, folder, end, shift_ef=None):
                 velocity = True
             if 'chi_fast: static tetrahedron series enabled' in line:
                 series = True
+            if 'transition_grid ' in line:
+                records.append(line.split('transition_grid ', 1)[1].strip())
             if 'band_sum excitation window' in line:
                 windows.append(line.split()[-6:])
             if 'band_sum occupied skip count base' in line:
@@ -255,6 +318,7 @@ def step(root, template, program, launcher, parent, folder, end, shift_ef=None):
     require(old == base and skip+count == end and 0 < occ < end, 'Unexpected band range')
     require(len(windows) == 1, 'Expected one excitation window record')
     window = excitation_window(root, end, occ, windows[0])
+    grid = transition_grid(before['settings'].get('RESPACK_FFT_GRID', ''), records)
     if reweight:
         require(0 <= skip < occ and threshold(folder) != threshold(parent),
                 'Expected a changed threshold and partial occupation')
@@ -271,7 +335,7 @@ def step(root, template, program, launcher, parent, folder, end, shift_ef=None):
         require((base, parent_hash) == previous(parent, root, original, program, end, reweight),
                 'Parent changed during the calculation')
     result = dict(base=base, end=end, occupied=occ, skip=skip, count=count,
-                  excitation_window=window,
+                  excitation_window=window, transition_grid=grid,
                   parent=str(parent) if parent else None, parent_sha256=parent_hash,
                   fermi=threshold(folder), reweight=reweight,
                   velocity_file=os.environ.get('RESPACK_VELOCITY_FILE'),

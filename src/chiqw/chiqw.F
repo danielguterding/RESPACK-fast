@@ -9,6 +9,7 @@
       use m_band_sum
       use m_external_velocity, only: velocity_begin
       use m_screening_mpi
+      use m_transition_grid, only: transition_grid
       include "config.h"
 !mpi global 
       comm_glb=MPI_COMM_WORLD
@@ -436,33 +437,6 @@
       nwy2=algn235(int(qwf/d2)+1)!20180412 by Yusuke Nomura 
       nwz2=algn235(int(qwf/d3)+1)!20180412 by Yusuke Nomura 
       !--
-      nfft1=nwx2+1
-      nfft2=nwy2+1
-      nfft3=nwz2+1
-      Nl123=nfft1*nfft2*nfft3 
-      if(myrank_glb.eq.MPI_io_rank)then 
-       write(6,*)'nwx2=',nwx2 
-       write(6,*)'nwy2=',nwy2 
-       write(6,*)'nwz2=',nwz2 
-       write(6,*)'nfft1=',nfft1 
-       write(6,*)'nfft2=',nfft2 
-       write(6,*)'nfft3=',nfft3 
-       write(6,*)'NL123=',Nl123  
-      endif 
-      call fft3_init(nwx2,nwy2,nwz2,nfft1,nfft2,nfft3,fs)
-!fork: FFTW plans for m_chi_fast
-      if(flg_fast==1)then
-       call chi_fast_init(nwx2,nwy2,nwz2,fast_mem_mb,
-     +                    myrank_glb.eq.MPI_io_rank,fast_gemm_sp==1,
-     +                    flg_gpu==1,fast_fft_sp==1)
-! The CUDA context and buffers belong to the calling rank's thread.
-! Complete each solve before starting the next q on the same GPU.
-       if(gpu_inverse)then
-        if(flg_async_eps==1.and.myrank_glb.eq.MPI_io_rank)
-     +   write(6,*) 'GPU inversion disables flg_async_eps'
-        flg_async_eps=0
-       endif
-      endif
 !--
 !20180302  
       call est_NTK(Nk_irr,Nsymq,SKI(1,1),rg(1,1,1),NTK)
@@ -852,6 +826,37 @@
       !--
       call MPI_BARRIER(comm_glb,ierr)
       !--
+! The actual wave and dielectric lists are now available on all ranks.
+      call transition_grid(comm_glb,myrank_glb,myrank,SK0,KG0,NG0,
+     + SQ,LG0,NGQ,pnq,reshape([b1,b2,b3],[3,3]),nwx2,nwy2,nwz2)
+      nfft1=nwx2+1
+      nfft2=nwy2+1
+      nfft3=nwz2+1
+      Nl123=nfft1*nfft2*nfft3
+      if(myrank_glb.eq.MPI_io_rank)then
+       write(6,*)'nwx2=',nwx2
+       write(6,*)'nwy2=',nwy2
+       write(6,*)'nwz2=',nwz2
+       write(6,*)'nfft1=',nfft1
+       write(6,*)'nfft2=',nfft2
+       write(6,*)'nfft3=',nfft3
+       write(6,*)'NL123=',Nl123
+      endif
+      call fft3_init(nwx2,nwy2,nwz2,nfft1,nfft2,nfft3,fs)
+!fork: FFTW plans for m_chi_fast
+      if(flg_fast==1)then
+       call chi_fast_init(nwx2,nwy2,nwz2,fast_mem_mb,
+     +                    myrank_glb.eq.MPI_io_rank,fast_gemm_sp==1,
+     +                    flg_gpu==1,fast_fft_sp==1)
+! The CUDA context and buffers belong to the calling rank's thread.
+! Complete each solve before starting the next q on the same GPU.
+       if(gpu_inverse)then
+        if(flg_async_eps==1.and.myrank_glb.eq.MPI_io_rank)
+     +   write(6,*) 'GPU inversion disables flg_async_eps'
+        flg_async_eps=0
+       endif
+      endif
+!--
       allocate(index_kpt(nkb1,nkb2,nkb3));index_kpt(:,:,:)=0     
       call make_index_kpt(NTK,nkb1,nkb2,nkb3,SK0(1,1),index_kpt(1,1,1)) 
 !--
