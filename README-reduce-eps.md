@@ -45,6 +45,41 @@ nonsymmetric matrices. Apply it separately to the three directions
 at Gamma, before any average. For a sequence of cutoffs each step
 uses the immediately preceding reduced inverse.
 
+## Reducing large matrices in column panels
+
+Set `--dielectric-columns` to a positive integer when the full inverse
+and the extracted blocks would exhaust device memory. For example,
+to reduce a static 32 Ry calculation in two steps, use
+
+```bash
+python3 util/reduce_eps_gpu.py /path/to/run cuts --mesh 3 3 3 \
+    --cutoffs 28 24 --dielectric-columns 1024
+```
+
+The first pass gathers only the discarded columns $X_{LH},X_{HH}$
+on the device. It factors $X_{HH}$ once by pivoted complex LU.
+A second pass gathers retained columns, solves the corresponding
+right hand sides in panels and writes the result in column order.
+Retained and discarded indices may interleave. Both passes check
+the complete record and must give the same SHA-256 digest of the
+decoded complex entries. A step that drops no modes needs one
+read and no solve. The next step reads the file just written.
+
+For $n$ initial columns and $r$ discarded columns the persistent
+matrix storage on the device is $16(nr+r^2)$ bytes, including
+the original discarded block for the full residual. Add the
+factorization workspace, pivots, panel buffers and library
+allocations. With $n=40479$ and $r=7363$ the persistent matrices
+take 5.25 GiB. Narrow cutoff steps reduce the storage for $r$ at
+the cost of additional disk traffic. The host also uses panels.
+A width of zero keeps the original full-matrix path.
+
+The panel solve uses `cupyx.scipy.linalg` on the GPU. The CPU
+panel reference uses SciPy. Compare with the direct inversion
+of the restricted dielectric using `local-tools/test_reduce_eps_gpu.py`.
+For the [full screening test](README-gpu-screening.md#end-to-end-test-from-a-clean-checkout)
+add `--schur-columns 3` to exercise the solve with short panels.
+
 ## Scope and checks
 
 * Use descending positive cutoffs in Ry strictly below the original

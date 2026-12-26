@@ -222,11 +222,12 @@ python3 local-tools/test_screening_chain.py build/cpu/src/chiqw/calc_chiqw \
 For the full CUDA test use a CUDA 12 or later build, CuPy and one
 device per MPI rank. This exercises the FP64 response, kinetic
 matrix elements, inverse and residual in three-column panels, then
-the cutoff reduction and four-index calculation on one GPU.
+the [streamed cutoff reduction](README-reduce-eps.md#reducing-large-matrices-in-column-panels)
+and four-index calculation on one GPU.
 
 ```bash
 python3 local-tools/test_screening_chain.py build/cuda/src/chiqw/calc_chiqw \
-    --launcher "mpirun -np 2 --bind-to none" --backend cuda --cupy
+    --launcher "mpirun -np 2 --bind-to none" --backend cuda --cupy --schur-columns 3
 ```
 
 For HIP use `--backend hip` with the corresponding executable.

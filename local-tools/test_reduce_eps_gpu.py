@@ -68,6 +68,72 @@ class TestReduction(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 schur.run(root, out, [1]*3, [.9])
 
+    def test_stream_unsorted_low_indices(self):
+        rng = np.random.default_rng(576)
+        n = 23
+        a = 9*np.eye(n)+rng.normal(size=(n, n))+1j*rng.normal(size=(n, n))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root/'inverse'
+            schur.write_matrix(path, np.linalg.inv(a), limit=39)
+            star = w4.Star(None, [], None, None, np.arange(n), [path])
+            for i, size in enumerate((n, 18, 12, 4, 1)):
+                keep = np.zeros(n, bool)
+                keep[rng.choice(n, size, replace=False)] = True
+                exact = np.linalg.inv(a[np.ix_(keep, keep)])
+                for width in (1, 2, 5, 23, 39):
+                    target = root/f'child{i}_{width}'
+                    digest, info = schur.reduce_panels(star, target, keep, width, limit=17)
+                    self.assertEqual(hashlib.sha256(target.read_bytes()).hexdigest(), digest)
+                    child = w4.inverse(w4.Star(None, [], None, None, np.flatnonzero(keep), [target]), np)
+                    np.testing.assert_allclose(child, exact, rtol=0., atol=3.e-15)
+                    self.assertLess(info['residual_F'], 1.e-14)
+                    self.assertEqual(info['after'], size)
+
+    def test_stream_gamma_and_next_step(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            write_case(root)
+            a = schur.run(root, root/'full', [1]*3, [.91, .88])
+            b = schur.run(root, root/'panel', [1]*3, [.91, .88], columns=1)
+            self.assertEqual(b.pop('dielectric_columns'), 1)
+            self.assertEqual(a, b)
+            for cut in ('e0.91', 'e0.88'):
+                p = w4.run(root/'panel'/cut, [1]*3)
+                f = w4.run(root/'full'/cut, [1]*3)
+                self.assertEqual(p['screened_head_eV'], f['screened_head_eV'])
+            with self.assertRaises(ValueError):
+                schur.run(root, root/'bad', [1]*3, [.88], columns=-3)
+
+    def test_stream_fails_closed(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            write_case(root)
+            orig = schur.selected
+            def changing(star, mask, width, digest):
+                for block in orig(star, mask, width, digest):
+                    yield block
+                if mask.sum() == 1:
+                    digest.update(b'unstable input')
+            with patch.object(schur, 'selected', changing):
+                with self.assertRaisesRegex(ValueError, 'changed between passes'):
+                    schur.run(root, root/'changed', [1]*3, [.9], columns=2)
+            self.assertFalse((root/'changed'/'reduction.json').exists())
+            with patch('scipy.linalg.lu_solve', side_effect=lambda _, c, **k: c*0+1.):
+                with self.assertRaisesRegex(ValueError, 'Unreliable Schur'):
+                    schur.run(root, root/'error', [1]*3, [.9], columns=2)
+            self.assertFalse((root/'error'/'reduction.json').exists())
+            path = root/'singular'
+            schur.write_matrix(path, np.array([[0, 1], [1, 0]], dtype=complex))
+            star = w4.Star(None, [], None, None, np.arange(2), [path])
+            with self.assertRaisesRegex(ValueError, 'discarded block'):
+                schur.reduce_panels(star, root/'failed', [False, True], 1)
+            with self.assertRaisesRegex(ValueError, 'Incomplete matrix output'):
+                schur.write_panels(root/'short', 3, [np.ones((3, 2), dtype=complex)])
+            with self.assertRaisesRegex(ValueError, 'Invalid output panel'):
+                schur.write_panels(root/'long', 3, [np.ones((3, 4), dtype=complex)])
+
     def test_split_record(self):
         rng = np.random.default_rng(212)
         a = rng.normal(size=(7, 7)) + 1j*rng.normal(size=(7, 7))

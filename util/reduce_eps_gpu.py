@@ -9,13 +9,15 @@ import argparse
 from dataclasses import replace
 import hashlib
 import json
+import math
 from pathlib import Path
 import shutil
 import struct
+import warnings
 
 import numpy as np
 
-from calc_w4_gpu import Z, clear, geometry, host, inverse, numbers, require
+from calc_w4_gpu import Z, clear, geometry, host, inverse, inverse_panels, numbers, require
 
 
 def reduce_block(matrix, keep, xp=np):
@@ -47,13 +49,10 @@ def reduce_block(matrix, keep, xp=np):
     return result, dict(before=n, after=len(lo), rhs_F=size, residual_F=residual)
 
 
-def write_matrix(path, matrix, xp=np, limit=2147483639):
-    """Write one column-major gfortran record, including split complex values."""
-    require(0 < limit <= 2147483639 and matrix.ndim == 2 and
-            matrix.shape[0] == matrix.shape[1] > 0 and matrix.dtype == xp.complex128,
-            'Invalid record or subrecord size')
-    total = int(matrix.size)*Z.itemsize
-    chunk = max(1, (8 << 20)//(len(matrix)*Z.itemsize))
+def write_panels(path, n, panels, limit=2147483639):
+    """Emit n-by-width host panels as one record, even across complex values."""
+    require(0 < limit <= 2147483639 and n > 0, 'Invalid record or subrecord size')
+    total = int(n)**2*Z.itemsize
     sha = hashlib.sha256()
     with path.open('xb') as f:
         def emit(data):
@@ -62,9 +61,11 @@ def write_matrix(path, matrix, xp=np, limit=2147483639):
 
         written = 0
         left = 0
-        for start in range(0, len(matrix), chunk):
-            strip = xp.ascontiguousarray(matrix[:, start:start+chunk].T)
-            data = memoryview(np.asarray(host(xp, strip), dtype=Z)).cast('B')
+        for panel in panels:
+            require(panel.ndim == 2 and panel.shape[0] == n and panel.shape[1] > 0 and
+                    panel.dtype == np.complex128 and written+panel.nbytes <= total,
+                    'Invalid output panel')
+            data = memoryview(np.ascontiguousarray(panel.T, dtype=Z)).cast('B')
             while data:
                 if not left:
                     size = left = min(total-written, limit)
@@ -76,11 +77,100 @@ def write_matrix(path, matrix, xp=np, limit=2147483639):
                 left -= count
                 if not left:
                     emit(struct.pack('<i', size if written == size else -size))
+            del panel
         require(written == total and left == 0, 'Incomplete matrix output')
     return sha.hexdigest()
 
 
-def run(root, output, mesh, cutoffs, xp=np):
+def write_matrix(path, matrix, xp=np, limit=2147483639):
+    """Write one column-major gfortran record, including split complex values."""
+    require(matrix.ndim == 2 and matrix.shape[0] == matrix.shape[1] > 0
+            and matrix.dtype == xp.complex128, 'Invalid matrix')
+    chunk = max(1, (8 << 20)//(len(matrix)*Z.itemsize))
+
+    def panels():
+        for start in range(0, len(matrix), chunk):
+            strip = xp.ascontiguousarray(matrix[:, start:start+chunk].T)
+            yield host(xp, strip).T
+
+    return write_panels(path, len(matrix), panels(), limit)
+
+
+def selected(star, mask, width, sha):
+    """Read one direction in full and pass only the selected columns, in order."""
+    for first, block in inverse_panels(star, width, np):
+        sha.update(memoryview(block.T).cast('B'))
+        take = mask[first:first+block.shape[1]]
+        if take.any():
+            yield block[:, take]
+        del block
+
+
+def reduce_panels(star, target, keep, width, xp=np, *, limit=2147483639):
+    """Two reads, one factorization. Store only the discarded columns and LU."""
+    keep = np.asarray(keep)
+    n = len(star.keep)
+    require(keep.dtype == bool and keep.shape == (n,) and keep.any() and
+            len(star.blocks) == 1 and isinstance(width, int) and width > 0,
+            'Need one inverse, a nonempty boolean mask and a positive panel width')
+    retained = int(keep.sum())
+    r = n-retained
+    info = dict(before=n, after=retained, rhs_F=0., residual_F=0.)
+    source = hashlib.sha256()
+    if not r:
+        return write_panels(target, n, selected(star, keep, width, source), limit), info
+    if xp is np:
+        from scipy.linalg import lu_factor, lu_solve
+    else:
+        from cupyx.scipy.linalg import lu_factor, lu_solve
+
+    # B=X_LH and D=X_HH. Rows can interleave and X_HL need not equal B^H.
+    b = xp.empty((retained, r), dtype=xp.complex128, order='F')
+    d = xp.empty((r, r), dtype=xp.complex128, order='F')
+    pos = 0
+    for block in selected(star, ~keep, width, source):
+        end = pos+block.shape[1]
+        b[:, pos:end] = xp.asarray(np.asfortranarray(block[keep]))
+        d[:, pos:end] = xp.asarray(np.asfortranarray(block[~keep]))
+        pos = end
+        del block
+    require(pos == r, 'Missing discarded columns')
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('error', RuntimeWarning)
+            factors = lu_factor(d, check_finite=False)
+    except RuntimeWarning as err:
+        raise ValueError('Unreliable discarded block factorization') from err
+    require(bool(xp.isfinite(factors[0]).all()) and bool((xp.diag(factors[0]) != 0).all()),
+            'Singular or nonfinite discarded block')
+    clear(xp)
+
+    def panels():
+        second = hashlib.sha256()
+        for block in selected(star, keep, width, second):
+            c = xp.asarray(np.asfortranarray(block[~keep]))
+            y = lu_solve(factors, c, check_finite=False)
+            rhs = float(xp.linalg.norm(c))
+            error = float(xp.linalg.norm(d @ y-c))
+            require(np.isfinite(rhs) and np.isfinite(error), 'Nonfinite Schur solve')
+            info['rhs_F'] = math.hypot(info['rhs_F'], rhs)
+            info['residual_F'] = math.hypot(info['residual_F'], error)
+            del c
+            child = block[keep]-host(xp, b @ y)
+            del y, block
+            require(np.isfinite(child).all(), 'Nonfinite reduced inverse')
+            yield child
+            del child
+        require(second.digest() == source.digest(), 'Inverse changed between passes')
+        require(np.isfinite(info['rhs_F']) and
+                0 <= info['residual_F'] <= 1.e-10*max(1., info['rhs_F']),
+                'Unreliable Schur solve')
+
+    return write_panels(target, retained, panels(), limit), info
+
+
+def run(root, output, mesh, cutoffs, xp=np, *, columns=0):
+    require(isinstance(columns, int) and columns >= 0, 'Use a nonnegative column count')
     root = root.resolve(strict=True)
     mesh = np.asarray(mesh, dtype=np.int64)
     require(mesh.shape == (3,) and mesh.min() > 0, 'Invalid mesh')
@@ -116,6 +206,8 @@ def run(root, output, mesh, cutoffs, xp=np):
         dirs.append(eps)
     report = dict(source=str(root), source_Ry=float(upper), cutoffs_Ry=cuts,
                   mesh=mesh.tolist(), backend=xp.__name__, blocks=[])
+    if columns:
+        report['dielectric_columns'] = columns
     for iq, star in enumerate(stars, 1):
         for eps in dirs:
             dest = eps/f'q{iq:03d}'
@@ -125,13 +217,17 @@ def run(root, output, mesh, cutoffs, xp=np):
             name = path.relative_to(source)
             block = dict(path=str(name), steps=[])
             # Reducing an average inverse is in general incorrect at Gamma.
-            matrix = inverse(replace(star, blocks=[path]), xp)
-            shell = star.norm2[star.keep]
+            direction = replace(star, blocks=[path])
+            matrix = None if columns else inverse(direction, xp)
             for cut, eps in zip(cuts, dirs):
-                mask = shell <= cut
-                matrix, info = reduce_block(matrix, mask, xp)
-                shell = shell[mask]
-                sha = write_matrix(eps/name, matrix, xp)
+                mask = direction.norm2[direction.keep] <= cut
+                if columns:
+                    sha, info = reduce_panels(direction, eps/name, mask, columns, xp)
+                    clear(xp)
+                else:
+                    matrix, info = reduce_block(matrix, mask, xp)
+                    sha = write_matrix(eps/name, matrix, xp)
+                direction = replace(direction, keep=direction.keep[mask], blocks=[eps/name])
                 block['steps'].append(dict(**info, cutoff_Ry=cut, sha256=sha))
             report['blocks'].append(block)
             del matrix
@@ -150,12 +246,14 @@ def main():
     parser.add_argument('output', type=Path, help='New directory for all cutoff subdirectories')
     parser.add_argument('--mesh', nargs=3, type=int, required=True, help='Full Gamma-centered mesh')
     parser.add_argument('--cutoffs', nargs='+', type=float, required=True, help='Descending values in Ry')
+    parser.add_argument('--dielectric-columns', type=int, default=0,
+                        help='Read and solve in panels of at most this width (0 keeps full matrices)')
     parser.add_argument('--cpu', action='store_true', help='Use NumPy for small reference tests')
     args = parser.parse_args()
     xp = np
     if not args.cpu:
         import cupy as xp
-    report = run(args.run, args.output, args.mesh, args.cutoffs, xp)
+    report = run(args.run, args.output, args.mesh, args.cutoffs, xp, columns=args.dielectric_columns)
     print('Maximum solve residual', max(s['residual_F'] for b in report['blocks'] for s in b['steps']))
 
 

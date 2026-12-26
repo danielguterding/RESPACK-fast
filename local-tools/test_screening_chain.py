@@ -97,6 +97,8 @@ def main():
     parser.add_argument('--launcher', default='', help='MPI command line')
     parser.add_argument('--backend', choices=['cpu', 'cuda', 'hip'], default='cpu')
     parser.add_argument('--cupy', action='store_true', help='Also run reduction and W4 on the GPU')
+    parser.add_argument('--schur-columns', type=int, default=0,
+                        help='Also stream the cutoff reduction in panels (requires SciPy for CPU)')
     args = parser.parse_args()
     program = args.program.resolve(strict=True)
     launcher = shlex.split(args.launcher)
@@ -121,7 +123,7 @@ def main():
         scan.run(states, template, program, launcher, base/'start', [8])
         scan.run(states, template, program, launcher, base/'shift', [8, 10],
                  parent=base/'start/b8', shift_ef=.45)
-        schur.run(base/'shift/b10', base/'cuts', [3]*3, [1.64], xp=xp)
+        schur.run(base/'shift/b10', base/'cuts', [3]*3, [1.64], xp=xp, columns=args.schur_columns)
         run = base/'cuts/e1.64'
         ref = base/'direct'
         cpu = template.replace('2.71', '1.64').replace('flg_gpu=1', 'flg_gpu=0')
