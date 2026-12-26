@@ -2,7 +2,7 @@
 add_library(chiqw_com STATIC
   est_NTK.f90 est_nwx2.f90 gen_grid.f90 inv.F90 invZGE.F90 m_fft3d_20150826.f90 m_rdinput.f90
   m_tetrahedron_20170325.F chiqw_sub.F wrt_optical_property.f90
-  static_gap.f90 m_tetrahedron_fast.F m_tetrahedron_soa.f90 band_sum.f90 external_velocity.f90
+  static_gap.f90 m_tetrahedron_fast.F m_tetrahedron_soa.f90 band_sum.f90 external_velocity.f90 screening_mpi.f90
   chi_fast.f90 eps_async.f90 thread_util.c wfn_shared.f90)
 respack_no_lto(chi_fast.f90)
 if(RESPACK_CUDA)
@@ -59,11 +59,14 @@ if((RESPACK_CUDA OR RESPACK_HIP) AND CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
 endif()
 install(TARGETS calc_chiqw RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+add_executable(check_screening_mpi EXCLUDE_FROM_ALL ../../local-tools/check_screening_mpi.f90)
+target_link_libraries(check_screening_mpi PRIVATE chiqw_com)
 if(RESPACK_CUDA OR RESPACK_HIP)
   add_executable(check_gpu_screening EXCLUDE_FROM_ALL ../../local-tools/check_gpu_screening.c)
   target_link_libraries(check_gpu_screening PRIVATE chiqw_com)
   set_target_properties(check_gpu_screening PROPERTIES LINKER_LANGUAGE Fortran)
   if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
     target_link_libraries(check_gpu_screening PRIVATE stdc++)
+    target_link_libraries(check_screening_mpi PRIVATE stdc++)
   endif()
 endif()

@@ -8,6 +8,7 @@
       use m_eps_async
       use m_band_sum
       use m_external_velocity, only: velocity_begin
+      use m_screening_mpi
       include "config.h"
 !mpi global 
       comm_glb=MPI_COMM_WORLD
@@ -1158,8 +1159,8 @@
 !fork: single-precision wave functions (fast_wfn_sp=1; -1 = auto: with
 !fork: single-precision FFTs, fast_fft_sp=1): half the memory; the
 !fork: rotation and everything after it stay in double precision.
-!fork: RESPACK_WFN_DP=1 forces double precision. The ring buffer VIR_new
-!fork: is only needed for more than one rank per q group.
+!fork: RESPACK_WFN_DP=1 forces double precision. Shift the virtual
+!      states in place in bounded MPI slabs when using several ranks.
       wf_sp=(flg_fast==1.and.(fast_wfn_sp==1.or.
      +      (fast_wfn_sp<0.and.fast_fft_sp==1)))
       call get_environment_variable('RESPACK_WFN_DP',cenv,lenv,ienv)
@@ -1183,27 +1184,17 @@
      +    ' on the node: ',wf_shared
       endif
       if(wf_sp)then
-       allocate(OCC(1,1,1),VIR(1,1,1),VIR_new(1,1,1))
+       allocate(OCC(1,1,1),VIR(1,1,1))
        if(wf_shared)then
         allocate(OCC4a(1,1,1),VIR4a(1,1,1))
        else
         allocate(OCC4a(NTG,1:nbufo,Nk_irr));OCC4a=(0.0,0.0)
         allocate(VIR4a(NTG,1:nbufv,Nk_irr));VIR4a=(0.0,0.0)
        endif
-       if(nproc>1)then
-        allocate(VIR4_new(NTG,1:nbufv,Nk_irr))
-       else
-        allocate(VIR4_new(1,1,1))
-       endif
       else
        allocate(OCC(NTG,1:nbufo,Nk_irr));OCC(:,:,:)=0.0d0 
        allocate(VIR(NTG,1:nbufv,Nk_irr));VIR(:,:,:)=0.0d0 
-       if(nproc>1)then
-        allocate(VIR_new(NTG,1:nbufv,Nk_irr));VIR_new(:,:,:)=0.0d0
-       else
-        allocate(VIR_new(1,1,1))
-       endif
-       allocate(OCC4a(1,1,1),VIR4a(1,1,1),VIR4_new(1,1,1))
+       allocate(OCC4a(1,1,1),VIR4a(1,1,1))
       endif
       if(.not.wf_shared)then
        OCC4=>OCC4a
@@ -1228,20 +1219,20 @@
         pnocld=pno 
         call MPI_Send(pnocld,1,MPI_INTEGER,dest,0,comm,ierr) 
         if(wf_sp)then
-         call MPI_Recv(OCC4(1,1,ik),nbufo*NTG,MPI_COMPLEX,
-     +                 dest,0,comm,status,ierr)
+         call states_sp(OCC4(:,:,ik),int(NTG,8)*nbufo,
+     +                  comm,source=dest)
         else
-         call MPI_Recv(OCC(1,1,ik),nbufo*NTG,MPI_DOUBLE_COMPLEX,
-     +                 dest,0,comm,status,ierr)
+         call states_dp(OCC(:,:,ik),int(NTG,8)*nbufo,
+     +                  comm,source=dest)
         endif
         pnvcld=pnv 
         call MPI_Send(pnvcld,1,MPI_INTEGER,dest,0,comm,ierr) 
         if(wf_sp)then
-         call MPI_Recv(VIR4(1,1,ik),nbufv*NTG,MPI_COMPLEX,
-     +                 dest,0,comm,status,ierr)
+         call states_sp(VIR4(:,:,ik),int(NTG,8)*nbufv,
+     +                  comm,source=dest)
         else
-         call MPI_Recv(VIR(1,1,ik),nbufv*NTG,MPI_DOUBLE_COMPLEX,
-     +                 dest,0,comm,status,ierr)
+         call states_dp(VIR(:,:,ik),int(NTG,8)*nbufv,
+     +                  comm,source=dest)
         endif
        else 
         allocate(zrd(NTG))
@@ -1270,11 +1261,11 @@
           endif
          enddo 
          if(wf_sp)then
-          call MPI_Send(Otmp4(1,1),nbufo*NTG,MPI_COMPLEX,
-     +                  source,0,comm,ierr)
+          call states_sp(Otmp4,int(NTG,8)*nbufo,
+     +                   comm,dest=source)
          else
-          call MPI_Send(Otmp(1,1),nbufo*NTG,MPI_DOUBLE_COMPLEX,
-     +                  source,0,comm,ierr)
+          call states_dp(Otmp,int(NTG,8)*nbufo,
+     +                   comm,dest=source)
          endif
         enddo!source 
         if(wf_sp)then
@@ -1326,11 +1317,11 @@
           endif
          enddo 
          if(wf_sp)then
-          call MPI_Send(Vtmp4(1,1),nbufv*NTG,MPI_COMPLEX,
-     +                  source,0,comm,ierr)
+          call states_sp(Vtmp4,int(NTG,8)*nbufv,
+     +                   comm,dest=source)
          else
-          call MPI_Send(Vtmp(1,1),nbufv*NTG,MPI_DOUBLE_COMPLEX,
-     +                  source,0,comm,ierr)
+          call states_dp(Vtmp,int(NTG,8)*nbufv,
+     +                   comm,dest=source)
          endif
         enddo!source 
         if(wf_sp)then
@@ -1356,17 +1347,11 @@
 !fork: with one rank per q group every rank has read all bands itself
        if(num_of_mpi_per_comm>1)then
         if(wf_sp)then
-         do ik=1,Nk_irr
-          call MPI_Bcast(OCC4(1,1,ik),nbufo*NTG,MPI_COMPLEX,
-     +                   0,comm_perp,ierr)
-          call MPI_Bcast(VIR4(1,1,ik),nbufv*NTG,MPI_COMPLEX,
-     +                   0,comm_perp,ierr)
-         enddo
+         call states_sp(OCC4,size(OCC4,kind=8),comm_perp)
+         call states_sp(VIR4,size(VIR4,kind=8),comm_perp)
         else
-         call MPI_Bcast(OCC,nbufo*Nk_irr*NTG,MPI_DOUBLE_COMPLEX,
-     +                  0,comm_perp,ierr)
-         call MPI_Bcast(VIR,nbufv*Nk_irr*NTG,MPI_DOUBLE_COMPLEX,
-     +                  0,comm_perp,ierr)
+         call states_dp(OCC,size(OCC,kind=8),comm_perp)
+         call states_dp(VIR,size(VIR,kind=8),comm_perp)
         endif
        endif
       ENDIF 
@@ -1466,8 +1451,8 @@
       if((q1/=0.0d0).or.(q2/=0.0d0).or.(q3/=0.0d0))then 
 !fork: no chiqw; the MPI sum goes in place into pchiqw (m_eps_async)
        allocate(pchiqw(NG_for_eps,NG_for_eps,nen))
-       allocate(i_for_pair(N_CALC_BAND*N_CALC_BAND))
-       allocate(j_for_pair(N_CALC_BAND*N_CALC_BAND))
+       allocate(i_for_pair(pair_capacity(nbufv,nbufo)))
+       allocate(j_for_pair(pair_capacity(nbufv,nbufo)))
        pchiqw(:,:,:)=0.0D0 
 !wavefunction rotation loop  
        do irot=0,nproc-1
@@ -1683,15 +1668,9 @@
      +                      source,         0, 
      +                        comm,    status,                  ierr)
        if(wf_sp)then
-        call MPI_SENDRECV(VIR4,nbufv*Nk_irr*NTG,MPI_COMPLEX,
-     +   dest,0,VIR4_new,nbufv*Nk_irr*NTG,MPI_COMPLEX,
-     +   source,0,comm,status,ierr)
+        call states_sp(VIR4,size(VIR4,kind=8),comm,dest,source)
        else
-       call MPI_SENDRECV(    VIR, nbufv*Nk_irr*NTG, MPI_DOUBLE_COMPLEX,
-     +                      dest,             0, 
-     +                    VIR_new, nbufv*Nk_irr*NTG, MPI_DOUBLE_COMPLEX,
-     +                     source,             0,
-     +                      comm,        status,             ierr)
+        call states_dp(VIR,size(VIR,kind=8),comm,dest,source)
        endif
        pnv=newpnv
        bnv=newbnv
@@ -1700,23 +1679,12 @@
        EV_AVE(1:nbufv)=EV_AVE_new(1:nbufv)
        E_VIR(1:nbufv,1:Nk_irr)=E_VIR_new(1:nbufv,1:Nk_irr)
        P_VIR(1:nbufv,1:NTK)=P_VIR_new(1:nbufv,1:NTK)
-       if(wf_sp)then
-        VIR4(1:NTG,1:nbufv,1:Nk_irr)=VIR4_new(1:NTG,1:nbufv,1:Nk_irr)
-       else
-        VIR(1:NTG,1:nbufv,1:Nk_irr)=VIR_new(1:NTG,1:nbufv,1:Nk_irr)
-       endif
        if(myrank.eq.0)write(6,*)'#MPI end' 
        endif!nproc>1
        enddo!irot 
        !--
        tfk(1)=MPI_Wtime()!fork
-       if(myrank.eq.0)then 
-        call MPI_REDUCE(MPI_IN_PLACE,pchiqw,NG_for_eps*NG_for_eps*nen,
-     +       MPI_DOUBLE_COMPLEX,MPI_SUM,0,comm,ierr)
-       else
-        call MPI_REDUCE(pchiqw,pchiqw,NG_for_eps*NG_for_eps*nen,
-     +       MPI_DOUBLE_COMPLEX,MPI_SUM,0,comm,ierr)
-       endif 
+       call sum_response(pchiqw,size(pchiqw,kind=8),comm,myrank)
        tfk(2)=MPI_Wtime()!fork
 !--
 !output (fork: m_eps_async; eps, its inverse and the files of
@@ -1759,12 +1727,10 @@
        enddo!igL
        allocate(chiqwgm(NG_for_eps,NG_for_eps,nen,3))
        chiqwgm(:,:,:,:)=0.0D0        
-       allocate(pchiqwgm(NG_for_eps,NG_for_eps,nen,3))
-       pchiqwgm(:,:,:,:)=0.0D0 
-       allocate(i_for_pair(N_CALC_BAND*N_CALC_BAND))
-       allocate(j_for_pair(N_CALC_BAND*N_CALC_BAND))
-       allocate(i_for_intra(N_CALC_BAND*N_CALC_BAND))
-       allocate(j_for_intra(N_CALC_BAND*N_CALC_BAND))
+       allocate(i_for_pair(pair_capacity(nbufv,nbufo)))
+       allocate(j_for_pair(pair_capacity(nbufv,nbufo)))
+       allocate(i_for_intra(pair_capacity(nbufv,nbufo)))
+       allocate(j_for_intra(pair_capacity(nbufv,nbufo)))
 !wavefunction-rotation loop  
 !wpl calc 20130308 
        wpl(:)=0.0d0;pwpl(:)=0.0d0
@@ -1952,7 +1918,7 @@
      +   SK0,(/q1,q2,q3/),numirr,numrot,trs,NG0,KG0,RW,rginv,pg,nsymq,
      +   nnp,L1,L2,L3,packing,LG0(1,1,iq),NG_for_eps,No_G_0,b1,b2,b3,
      +   MAT_NLr_rNL,N_docc+bnv-1,bno-1,dmna,dmnr,nkb1,nkb2,nkb3,imt1,
-     +   index_kpt,FermiEnergy,delt,nen,em,pchigm=pchiqwgm)
+     +   index_kpt,FermiEnergy,delt,nen,em,pchigm=chiqwgm)
        else
 !$OMP PARALLEL PRIVATE(ij,ib,jb,ix,
 !$OMP&                 e1_1D,e2_1D,ik,shift_G,ikq, 
@@ -2143,7 +2109,7 @@
       enddo!ij 
 !$OMP END DO
 !$OMP CRITICAL
-      pchiqwgm=pchiqwgm+pc0dgm 
+      chiqwgm=chiqwgm+pc0dgm
 !$OMP END CRITICAL
       deallocate(pc0dgm,fftwk,wfunc,m_tmp,ismgm,mtx)
       deallocate(C0_K,C0_KQ,kpq,e1_1D,e2_1D,e1_3D,e2_3D,xow,xow_1D,ca1) 
@@ -2194,15 +2160,9 @@
      +                      source,         0, 
      +                        comm,    status,                  ierr)
        if(wf_sp)then
-        call MPI_SENDRECV(VIR4,nbufv*Nk_irr*NTG,MPI_COMPLEX,
-     +   dest,0,VIR4_new,nbufv*Nk_irr*NTG,MPI_COMPLEX,
-     +   source,0,comm,status,ierr)
+        call states_sp(VIR4,size(VIR4,kind=8),comm,dest,source)
        else
-       call MPI_SENDRECV(    VIR, nbufv*Nk_irr*NTG, MPI_DOUBLE_COMPLEX,
-     +                      dest,             0, 
-     +                   VIR_new, nbufv*Nk_irr*NTG, MPI_DOUBLE_COMPLEX,
-     +                    source,             0,
-     +                      comm,        status,             ierr)
+        call states_dp(VIR,size(VIR,kind=8),comm,dest,source)
        endif
        pnv=newpnv
        bnv=newbnv
@@ -2212,18 +2172,12 @@
        EV_AVE(1:nbufv)=EV_AVE_new(1:nbufv)
        E_VIR(1:nbufv,1:Nk_irr)=E_VIR_new(1:nbufv,1:Nk_irr)
        P_VIR(1:nbufv,1:NTK)=P_VIR_new(1:nbufv,1:NTK)
-       if(wf_sp)then
-        VIR4(1:NTG,1:nbufv,1:Nk_irr)=VIR4_new(1:NTG,1:nbufv,1:Nk_irr)
-       else
-        VIR(1:NTG,1:nbufv,1:Nk_irr)=VIR_new(1:NTG,1:nbufv,1:Nk_irr)
-       endif
        if(myrank.eq.0) write(6,*)'#MPI end' 
       endif!nproc>1
       enddo!irot 
       !--
       tfk(1)=MPI_Wtime()!fork
-      call MPI_REDUCE(pchiqwgm,chiqwgm,NG_for_eps*NG_for_eps*nen*3,
-     +     MPI_DOUBLE_COMPLEX,MPI_SUM,0,comm,ierr)
+      call sum_response(chiqwgm,size(chiqwgm,kind=8),comm,myrank)
       tfk(2)=MPI_Wtime()!fork
       call MPI_REDUCE(pwpl,wpl,3,MPI_DOUBLE_COMPLEX,MPI_SUM,0,comm,ierr)
 !--
@@ -2263,10 +2217,6 @@
        write(301,*) q1,q2,q3 
        close(301) 
        !--
-       allocate(epsqwgm(NG_for_eps,NG_for_eps,nen,3))
-       epsqwgm(:,:,:,:)=0.0d0 
-       allocate(eps_rpa(NG_for_eps,NG_for_eps));eps_rpa(:,:)=0.0d0 
-       allocate(chi0(NG_for_eps,NG_for_eps));chi0(:,:)=0.0d0 
 !--
 !OPEN(60000-,W,FILE='epsqw(G,G)) 
        do ix=1,3
@@ -2284,7 +2234,7 @@
        !--
        tfk(3)=MPI_Wtime()!fork
 ! fork: the 3 x nen inversions in parallel (OpenMP), single-threaded
-! LAPACK each; chiqwgm is used in place, eps goes to epsqwgm.
+! LAPACK each. The same array holds chi, eps and the inverse.
 !$OMP PARALLEL DO DEFAULT(SHARED) SCHEDULE(DYNAMIC,1) COLLAPSE(2)
 !$OMP&            PRIVATE(ix,ie,file_num_chi_ie,file_num_eps_ie)
 !$OMP&            IF(.NOT.gpu_inverse)
@@ -2292,10 +2242,9 @@
         do ie=1,nen 
          file_num_chi_ie=0 
          file_num_eps_ie=file_num_eps_base_start+(ix-1)*1000+ie
-         call calc_eps_rpa_q_0(NTG,NG_for_eps,LG0(1,1,iq),
+         call calc_eps_rpa_q_0_inplace(NTG,NG_for_eps,LG0(1,1,iq),
      +                     q1,q2,q3,b1(1),b2(1),b3(1),
      +                     chiqwgm(1,1,ie,ix),tpi,No_G_0,
-     +                     epsqwgm(1,1,ie,ix),
      +                     wd(ix),delt,em(ie),     
      +                     file_num_chi_ie,file_num_eps_ie)  
          close(file_num_eps_ie)
@@ -2315,7 +2264,7 @@
         write(filename,'("dat.epsqw.",i3.3)')file_num_eps  
         OPEN(file_num_eps,FILE=filename,FORM='unformatted') 
         rewind(file_num_eps)
-        write(file_num_eps)(((epsqwgm(ig,jg,ie,ix),ig=1,NG_for_eps)
+        write(file_num_eps)(((chiqwgm(ig,jg,ie,ix),ig=1,NG_for_eps)
      +                               ,jg=1,NG_for_eps),ie=1,nen) 
         close(file_num_eps)
        enddo 
@@ -2339,17 +2288,16 @@
 !optical properties
        ierr=CHDIR("..")
        allocate(eps00w(1:nen,1:3));eps00w=0.0d0  
-       eps00w(:,:)=epsqwgm(No_G_0,No_G_0,:,:) 
+       eps00w(:,:)=chiqwgm(No_G_0,No_G_0,:,:)
        call wrt_optical_property(nen,em(1),eps00w(1,1)) 
        deallocate(eps00w) 
        ierr=CHDIR("..")
-       deallocate(epsqwgm,eps_rpa,chi0)
        !--
        !ierr=CHDIR("../..")!20170413 
        !--
        call system('pwd') 
       endif!myrank==0  
-      deallocate(chiqwgm,pchiqwgm,i_for_pair,j_for_pair)
+      deallocate(chiqwgm,i_for_pair,j_for_pair)
       deallocate(i_for_intra,j_for_intra) 
       !--
       endif!q=0 or q/=0

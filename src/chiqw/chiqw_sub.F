@@ -505,122 +505,63 @@
       return 
       end 
 !---
-      subroutine calc_eps_rpa_q_0(NTG,NG_for_eps,LG0,
+      subroutine calc_eps_rpa_q_0_inplace(NTG,NG_for_eps,LG0,
      +                   q1,q2,q3,b1,b2,b3,
-     +                   chi0,tpi,No_G_0,eps_rpa,
-     +                   wd,delt,wcmplx,   
-     +                   file_num_chi,file_num_eps)  
-      implicit none 
-      integer::NTG,NG_for_eps,No_G_0,file_num_chi,file_num_eps 
-      integer::LG0(3,NTG)    
-      real(8)::q1,q2,q3,b1(3),b2(3),b3(3),tpi,wd,delt,w  
-      complex(8)::chi0(NG_for_eps,NG_for_eps)
+     +                   response,tpi,No_G_0,wd,delt,wcmplx,
+     +                   file_num_chi,file_num_eps)
+      implicit none
+      integer::NTG,NG_for_eps,No_G_0,file_num_chi,file_num_eps
+      integer::LG0(3,NTG),ig,jg
+      real(8)::q1,q2,q3,b1(3),b2(3),b3(3),tpi,wd,delt,w
+      real(8)::qgL(3),length(NG_for_eps)
+      complex(8),intent(inout)::response(NG_for_eps,NG_for_eps)
       complex(8)::wcmplx,f
-      integer::ig,jg,igL1,igL2,igL3,jgL1,jgL2,jgL3 
-      real(8)::qgL(3),qgL1,qgL2,qgLi,qgLj   
-      complex(8)::eps_rpa(NG_for_eps,NG_for_eps) 
-!
       if(file_num_chi==0) write(6,*)'not write chi'
-!Factor of 2 is needed for only LDA-polarization calculation, pointed by Yohiro Nohara, 2009 5 27 ---* 
-      chi0(:,:)=2.0d0*chi0(:,:) 
-      !
-      !20191210 Kazuma Nakamura 
-      !
-      w=abs(dble(wcmplx))  
-      if(w<1.0d-5)then 
-       w=1.0d-5 
-       write(6,*)' ' 
-       write(6,'(a)')'### Since omega=0, change to omega=1.0d-5 ###' 
-       write(6,*)' ' 
-      endif 
-      !
-!     wd=0.0d0 
-!calc_eps_rpa_q=0 
+      w=abs(dble(wcmplx))
+      if(w<1.0d-5)then
+       w=1.0d-5
+       write(6,*)' '
+       write(6,'(a)')'### Since omega=0, change to omega=1.0d-5 ###'
+       write(6,*)' '
+      endif
       write(6,*)'calc eps_rpa_q=0'
-      write(6,*)' ' 
-      eps_rpa(:,:)=0.0D0 
-      do ig=1,NG_for_eps 
-       igL1=LG0(1,ig)
-       igL2=LG0(2,ig)
-       igL3=LG0(3,ig)
-       qgL(:)=(q1+dble(igL1))*b1(:)
-     +       +(q2+dble(igL2))*b2(:)
-     +       +(q3+dble(igL3))*b3(:)
-       qgL2=qgL(1)**2+qgL(2)**2+qgL(3)**2
-       qgLi=dsqrt(qgL2) 
-      do jg=1,NG_for_eps   
-       jgL1=LG0(1,jg)
-       jgL2=LG0(2,jg)
-       jgL3=LG0(3,jg)
-       qgL(:)=(q1+dble(jgL1))*b1(:)
-     +       +(q2+dble(jgL2))*b2(:)
-     +       +(q3+dble(jgL3))*b3(:)
-       qgL2=qgL(1)**2+qgL(2)**2+qgL(3)**2
-       qgLj=dsqrt(qgL2) 
-!head 
-       if(ig==jg.and.ig==No_G_0)then 
-!       write(file_num_chi,'(3F20.10)') qgLi,chi0(ig,jg)
-        eps_rpa(ig,jg)
-     + =1.0D0-chi0(ig,jg)*2.0D0*tpi 
-     + +cmplx(-wd**2/(w**2+delt**2),delt*wd**2/(w**3+w*delt**2))
-       endif 
-!body(diag)
-       if(ig==jg.and.ig/=No_G_0)then 
-!       write(file_num_chi,'(3F20.10)') qgLi,chi0(ig,jg)
-        eps_rpa(ig,jg)=1.0D0-chi0(ig,jg)*2.0D0*tpi/qgLi/qgLj  
-       endif 
-!wing(column) 
-       if(ig/=jg.and.ig==No_G_0)then 
-        eps_rpa(ig,jg)=-chi0(ig,jg)*2.0D0*tpi/qgLj  
-       endif 
-!wing(raw) 
-       if(ig/=jg.and.jg==No_G_0)then 
-        eps_rpa(ig,jg)=-chi0(ig,jg)*2.0D0*tpi/qgLi
-       endif      
-!body(off diag)
-       if(ig/=jg.and.ig/=No_G_0.and.jg/=No_G_0) then 
-        eps_rpa(ig,jg)=-chi0(ig,jg)*2.0D0*tpi/qgLi/qgLj 
-       endif 
-      enddo 
-      enddo 
-!---
-!      write(6,*)' '
-!      write(6,*)'eps(i,G0)'
-!      do ig=1,NG_for_eps
-!       write(6,*) ig,eps_rpa(ig,No_G_0)
-!      enddo 
-!      write(6,*)' '
-!      write(6,*)'eps(G0,j)'
-!      do ig=1,NG_for_eps
-!       write(6,*) ig,eps_rpa(No_G_0,ig)
-!      enddo 
-!      write(6,*)' '
-!---
-!      do ig=1,NG_for_eps
-!       do jg=1,NG_for_eps
-!        write(6,'(2i8,2f15.8)') ig,jg,eps_rpa(ig,jg)
-!       enddo 
-!      enddo 
-!---
-      call invZGE(NG_for_eps,eps_rpa(1,1)) 
-!---
+      write(6,*)' '
+! Once per wave. Keep the true zero for the diagonal output.
+      do ig=1,NG_for_eps
+       qgL(:)=(q1+dble(LG0(1,ig)))*b1(:)
+     +       +(q2+dble(LG0(2,ig)))*b2(:)
+     +       +(q3+dble(LG0(3,ig)))*b3(:)
+       length(ig)=dsqrt(qgL(1)**2+qgL(2)**2+qgL(3)**2)
+      enddo
+! Replace chi by epsilon in Fortran column order. The first 2 is
+! the LDA polarization factor (Yohiro Nohara, 2009). Keep the
+! original plasma convention for the head, also at zero frequency.
+      do jg=1,NG_for_eps
+       do ig=1,NG_for_eps
+        f=2.0d0*response(ig,jg)
+        if(ig==No_G_0.and.jg==No_G_0)then
+         response(ig,jg)=1.0d0-f*2.0d0*tpi
+     +    +cmplx(-wd**2/(w**2+delt**2),delt*wd**2/(w**3+w*delt**2))
+        else if(ig==jg)then
+         response(ig,jg)=1.0d0-f*2.0d0*tpi/length(ig)/length(jg)
+        else if(ig==No_G_0)then
+         response(ig,jg)=-f*2.0d0*tpi/length(jg)
+        else if(jg==No_G_0)then
+         response(ig,jg)=-f*2.0d0*tpi/length(ig)
+        else
+         response(ig,jg)=-f*2.0d0*tpi/length(ig)/length(jg)
+        endif
+       enddo
+      enddo
+      call invZGE(NG_for_eps,response(1,1))
       write(6,*)'calc eps_rpa_inv_q=0'
-      write(6,*)' ' 
-      do ig=1,NG_for_eps 
-       igL1=LG0(1,ig)
-       igL2=LG0(2,ig)
-       igL3=LG0(3,ig)
-       qgL(:)=(q1+dble(igL1))*b1(:)
-     +       +(q2+dble(igL2))*b2(:)
-     +       +(q3+dble(igL3))*b3(:)
-       qgL2=qgL(1)**2+qgL(2)**2+qgL(3)**2
-       qgL1=dsqrt(qgL2) 
-       f=eps_rpa(ig,ig)
-!     write(file_num_eps,'(3F20.10)') qgL1,dble(1.0D0/f),dimag(1.0d0/f) 
-      write(file_num_eps,'(3F20.10)') qgL1,dble(f),dimag(f)  
-      enddo 
-      return 
-      end 
+      write(6,*)' '
+      do ig=1,NG_for_eps
+       f=response(ig,ig)
+       write(file_num_eps,'(3F20.10)') length(ig),dble(f),dimag(f)
+      enddo
+      return
+      end
 !--
       subroutine judge_FermiInside(NTK,NTB,E_EIG,FermiEnergy,
      + WindowInside,Tindx,E_AVE,band_max,band_min) 

@@ -125,6 +125,54 @@ working directories and compare all inverse dielectric blocks, including
 the three at Gamma. Keep the mesh, number of bands, exclusion space,
 frequency grid and dielectric cutoff fixed.
 
+## Host memory and MPI counts
+
+The CPU, CUDA and HIP builds share these changes. They require no
+extra switches. At Gamma the old root rank held three sets of
+directional matrices during inversion, plus two unused square arrays.
+The polarization is now reduced onto the root in place. After saving
+any band checkpoint, the code converts each block in column order to
+the dielectric and then its inverse in the same array. It computes
+each reciprocal length once per direction and frequency.
+
+For $n$ reciprocal vectors and $f$ frequencies the main program now
+stores $3fn^2$ complex numbers at Gamma. It saves
+$16(6f+2)n^2$ bytes of declared arrays on the root during inversion
+and $48fn^2$ bytes on the other ranks. For $f=1$ and $n=26296$
+these differences are 88.51 GB and 33.19 GB. These are storage counts.
+Actual peak memory also includes work arrays, wave functions, MPI,
+the program's other phases and any asynchronous processing.
+
+`screening_mpi.f90` passes at most $2^{23}$ complex values per
+message for wave-function transfers and susceptibility reductions,
+with 64-bit offsets. For example, the old single call to reduce the
+three directional static blocks would already exceed a signed 32-bit
+element count at $n=26755$. A ring shift now uses
+`MPI_Sendrecv_replace` on bounded slices. It needs no second copy
+of all the rank's virtual states. Each band pair list is bounded by
+the local occupied and virtual buffer sizes. A list which would exceed
+the default integer range is rejected. Other limits, including GPU
+workspace and the BLAS size limit on a single inverse, still apply.
+
+Test these paths without a GPU, using a CPU build and at least two
+MPI ranks. The test deliberately uses short, uneven slices.
+It covers point-to-point distribution, broadcast, a circular shift
+and the three-direction sum. It also checks the Gamma inverse on
+complex matrices with a nonleading head, with and without a plasma term.
+
+```bash
+cmake --build build/cpu --target check_screening_mpi
+mpirun -np 3 build/cpu/src/chiqw/check_screening_mpi
+```
+
+On three CPU ranks the Gamma inverse residuals in maximum norm
+were below $2.3\times10^{-16}$. On an artificial $3^3$ mesh the
+old and new CPU programs gave identical stored dielectric entries
+for all 16 blocks in seven small runs. The comparisons included the
+legacy and fast paths, single and double wave functions, one and two
+momentum groups, full and constrained screening, and 1 and 50
+frequencies. Large reductions may use a different order of addition.
+
 ## Source changes
 
 Modified 26 December 2026 on top of `gpu`, under the same GPLv3 license.

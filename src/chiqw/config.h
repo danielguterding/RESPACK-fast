@@ -101,22 +101,16 @@
       complex(8),allocatable::mtx(:,:)!mtx(NTK,NGeps)
       complex(8),allocatable::m_tmp(:)!m_tmp(NGeps)
       complex(8),allocatable::epsqw(:,:,:)
-      complex(8),allocatable::chi0(:,:)!chi0(NGeps,NGeps)
-      complex(8),allocatable::eps_rpa(:,:)!eps_rpa(NGeps,NGeps)
       complex(8),allocatable::chiqwgm(:,:,:,:)
-      complex(8),allocatable::pchiqwgm(:,:,:,:)
       complex(8),allocatable::pc0dgm(:,:,:,:)
       complex(8),allocatable::ismgm(:,:,:)
-      complex(8),allocatable::epsqwgm(:,:,:,:)
       complex(8),allocatable::eps00w(:,:)
 !     complex(8),allocatable::m_tmp_st(:)!m_tmp_st(NGeps) 
 !     complex(8),allocatable::ism_st(:,:)!ism_st(NTK,NGeps) 
 !epsqw(NGeps,NGeps,nen)
 !chiqwgm(NGeps,NGeps,nen,3) 
-!pchiqwgm(NGeps,NGeps,nen,3)
 !pc0dgm(NGeps,NGeps,nen,3) 
 !ismgm(NTK,NGeps,3)
-!epsqwgm(NGeps,NGeps,nen,3)
 !     integer::jdirec!20170322 
 !NonLocalCorrection 
       integer::ix,JB 
@@ -131,15 +125,12 @@
       integer::id,ip,iu,N_docc,N_pocc,N_uocc,N_occ,N_vir 
       complex(8),allocatable::OCC(:,:,:)!OCC(NTG,1:nbufo,Nk_irr)
       complex(8),allocatable::VIR(:,:,:)!VIR(NTG,1:nbufv,Nk_irr)
-      complex(8),allocatable::VIR_new(:,:,:)
-!VIR_new(NTG,1:nbufv,Nk_irr) 
       complex(8),allocatable::Otmp(:,:)!Otmp(NTG,1:nbufo) 
       complex(8),allocatable::Vtmp(:,:)!Vtmp(NTG,1:nbufv) 
 !fork: single-precision wave functions on the GPU path (wf_sp)
       logical::wf_sp,wf_shared,wf_leader
       complex(4),pointer,contiguous::OCC4(:,:,:),VIR4(:,:,:)
       complex(4),allocatable,target::OCC4a(:,:,:),VIR4a(:,:,:)
-      complex(4),allocatable::VIR4_new(:,:,:)
       complex(4),allocatable::Otmp4(:,:),Vtmp4(:,:)
       complex(8),allocatable::zrd(:),zw(:)
       character(len=16)::cenv
