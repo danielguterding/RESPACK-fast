@@ -12,6 +12,8 @@ smaller dielectric cutoffs with one GPU. For increasing band limits,
 [reuse the static band sum](README-band-scan.md) and compute just the
 additional transitions. For [small Fermi-level changes](README-band-scan.md#changing-the-fermi-level),
 update only transitions touching partially occupied bands.
+For band-cRPA with a nonlocal potential, [read external velocity
+matrix elements](README-velocity.md) for the zero-momentum response.
 
 | Setting | Operation | Requirements |
 |---|---|---|
@@ -67,8 +69,8 @@ columns to limit temporary storage. The host checks finiteness of the
 whole result and recomputes the first, middle and last requested pair
 by direct summation for every tile and $k$. A discrepancy above
 $10^{-10}$ in absolute value stops the run. The same Fortran code
-applies nonlocal terms, small-denominator rules and band selection
-in both paths. Sampling detects indexing errors but gives no bound
+applies any supplied nonlocal velocity, small-denominator rules and
+band selection in both paths. Sampling detects indexing errors but gives no bound
 on untested entries.
 
 With `fp64`, for each frequency the device builds

@@ -96,6 +96,10 @@ def signature(root, template, program, prefix):
     settings = {k: v for k, v in os.environ.items()
                 if k.startswith('RESPACK_') or k == 'NVIDIA_TF32_OVERRIDE'}
     settings['RESPACK_BAND_SUM'] = '1'
+    if settings.get('RESPACK_VELOCITY_FILE'):
+        velocity = Path(settings['RESPACK_VELOCITY_FILE'])
+        require(velocity.is_absolute(), 'Use an absolute velocity path')
+        settings['velocity_sha256'] = digest(velocity)
     return dict(driver=digest(Path(__file__)), program=digest(program),
                 input=hashlib.sha256(band_input(template, prefix).encode()).hexdigest(),
                 settings=settings, files={str(f.relative_to(root)): digest(f) for f in files},

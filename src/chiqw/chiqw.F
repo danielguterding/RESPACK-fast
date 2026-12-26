@@ -7,6 +7,7 @@
       use m_chi_fast
       use m_eps_async
       use m_band_sum
+      use m_external_velocity, only: velocity_begin
       include "config.h"
 !mpi global 
       comm_glb=MPI_COMM_WORLD
@@ -333,7 +334,10 @@
 !      stop
 !--
 !OPEN(131,R,FILE='dat.MAT_NLr_rNL')---not active---
-      allocate(MAT_NLr_rNL(3,NTB,NTB,Nk_irr));MAT_NLr_rNL=0.0d0   
+! The legacy reader is inactive. Represent its zero correction without
+! allocating 48*NTB**2*Nk_irr bytes per rank. External velocities below
+! are read by band block in the fast q=0 path.
+      allocate(MAT_NLr_rNL(3,0,0,0))
 !rewind(131) 
 !close(131) 
 !---
@@ -1012,6 +1016,8 @@
      + flg_calc_type,nen,flg_cRPA_band,Nk_irr,Nq_irr,N_CALC_BAND,
      + N_occ,N_docc,N_vir,WindowInside,Ns,Nb,flg_async_eps,
      + flg_fast,FermiEnergy,band_min,band_max)
+      call velocity_begin(comm_glb,myrank_glb,flg_fast,
+     + flg_cRPA_band,N_CALC_BAND,N_occ,Nk_irr,numirr,trs)
       if(myrank_glb.eq.MPI_io_rank)then 
        write(6,*)'N_occ=',N_occ 
        write(6,*)'N_vir=',N_vir  
@@ -1865,7 +1871,8 @@
          deallocate(C0_K,C0_KQ) 
 !20170424 
         NLvm(:)=0.0d0 
-        NLvm(:)=MAT_NLr_rNL(:,ib+(N_docc+bnv-1),jb+(bno-1),numirr(ik))
+        if(size(MAT_NLr_rNL,2)>0)
+     +    NLvm(:)=MAT_NLr_rNL(:,ib+(N_docc+bnv-1),jb+(bno-1),numirr(ik))
         pk_1D(ik,:)=-ci*(vm(:)-NLvm(:)) 
         !--
         fk_1D(ik)=1.0d0
@@ -2009,7 +2016,8 @@
          endif 
 !2017022 
          NLvm(:)=0.0d0 
-         NLvm(:)=MAT_NLr_rNL(:,ib+(N_docc+bnv-1),jb+(bno-1),numirr(ik))
+         if(size(MAT_NLr_rNL,2)>0)
+     +    NLvm(:)=MAT_NLr_rNL(:,ib+(N_docc+bnv-1),jb+(bno-1),numirr(ik))
          vm(:)=-ci*(vm(:)-NLvm(:))/del_eps!correct  
 !20170424 
          do ix=1,3

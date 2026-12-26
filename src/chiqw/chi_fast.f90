@@ -38,6 +38,7 @@ module m_chi_fast
   use omp_lib
   use m_tetrahedron_fast, only: ttrhdrn_chi0_pm
   use m_band_sum, only: band_sum_shift, parent_fermi
+  use m_external_velocity, only: velocity_active, velocity_read, velocity_add, velocity_release
   implicit none
   include 'fftw3.f03'
   private
@@ -252,7 +253,7 @@ contains
     integer, intent(in) :: NGeps, No_G_0
     integer, intent(in) :: LG0(3, NTG)
     real(8), intent(in) :: b1(3), b2(3), b3(3)
-    complex(8), intent(in) :: MAT_NL(3, NTB, NTB, Nk_irr)
+    complex(8), intent(in) :: MAT_NL(:, :, :, :)
     integer, intent(in) :: off_v, off_o
     real(8), intent(in) :: dmna, dmnr, Ef, delt
     integer, intent(in) :: nkb1, nkb2, nkb3, nen
@@ -296,6 +297,12 @@ contains
       write(6,*) 'chi_fast_pairs: chi_fast_init not called'; stop
     end if
     if (N_PAIR <= 0) return
+    if (size(MAT_NL, 2) > 0) then
+      if (any(shape(MAT_NL) /= [3, NTB, NTB, Nk_irr])) error stop 'chi_fast: wrong nonlocal array size'
+      if (velocity_active) error stop 'chi_fast: duplicate nonlocal term'
+    end if
+    if (lq0 .and. velocity_active) call velocity_read(off_v + minval(ipair), off_v + maxval(ipair), &
+                                                     off_o + minval(jpair), off_o + maxval(jpair))
     nthr = omp_get_max_threads()
     scl = 1d0/dble(ngrid)
 
@@ -687,6 +694,7 @@ contains
       deallocate(ext0)
       if (lev0 < 2) call omp_set_max_active_levels(lev0)
     end if
+    if (lq0 .and. velocity_active) call velocity_release()
     ! with the GPU, the tetrahedron time runs concurrently (except for the first tile): the sum is not the wall time
     if (verbose) write(6,'(a,3f10.2)') ' chi_fast: time (s) pair densities / tetrahedron / zgemm ', tA, tB, tC
     if (verbose .and. use_gpu) write(6,'(a,3f10.2)') ' chi_fast: pair densities (s) CPU rotation / bands (upload, FFT) /' &
@@ -793,10 +801,12 @@ contains
                 gv(:) = dble(KG0(1, ig, ik))*b1(:) + dble(KG0(2, ig, ik))*b2(:) + dble(KG0(3, ig, ik))*b3(:)
                 sumv(:) = sumv(:) + gv(:)*conjg(cI(ig, il))*cJ(ig, jl)
               end do
+              if (velocity_active) call velocity_add(ik, ib + off_v, jb + off_o, wf_sp, sumv)
               vm(:) = sumv(:)*zimag
               del = E_VIR(ib, numirr(ikq)) - E_OCC(jb, numirr(ik))
               if (abs(del) < delt) del = delt
-              nlvm(:) = MAT_NL(:, ib + off_v, jb + off_o, numirr(ik))
+              nlvm = zzero
+              if (size(MAT_NL, 2) > 0) nlvm(:) = MAT_NL(:, ib + off_v, jb + off_o, numirr(ik))
               vm(:) = -zimag*(vm(:) - nlvm(:))/del
               do ix = 1, 3
                 V(row, ix) = vm(ix)
@@ -904,10 +914,12 @@ contains
                 gv(:) = dble(KG0(1, ig, ik))*b1(:) + dble(KG0(2, ig, ik))*b2(:) + dble(KG0(3, ig, ik))*b3(:)
                 sumv(:) = sumv(:) + gv(:)*conjg(cI(ig, il))*cJ(ig, jl)
               end do
+              if (velocity_active) call velocity_add(ik, ib + off_v, jb + off_o, wf_sp, sumv)
               vm(:) = sumv(:)*zimag
               del = E_VIR(ib, numirr(ikq)) - E_OCC(jb, numirr(ik))
               if (abs(del) < delt) del = delt
-              nlvm(:) = MAT_NL(:, ib + off_v, jb + off_o, numirr(ik))
+              nlvm = zzero
+              if (size(MAT_NL, 2) > 0) nlvm(:) = MAT_NL(:, ib + off_v, jb + off_o, numirr(ik))
               vm(:) = -zimag*(vm(:) - nlvm(:))/del
               do ix = 1, 3
                 V(row, ix) = vm(ix)
@@ -1158,10 +1170,12 @@ contains
                   sumv(:) = sumv(:) + gv(:)*conjg(cI(igg, pil(lp)))*cJ(igg, pjl(lp))
                 end do
               end if
+              if (velocity_active) call velocity_add(ik, ib + off_v, jb + off_o, wf_sp, sumv)
               vm(:) = sumv(:)*zimag
               del = E_VIR(ib, numirr(ikq)) - E_OCC(jb, numirr(ik))
               if (abs(del) < delt) del = delt
-              nlvm(:) = MAT_NL(:, ib + off_v, jb + off_o, numirr(ik))
+              nlvm = zzero
+              if (size(MAT_NL, 2) > 0) nlvm(:) = MAT_NL(:, ib + off_v, jb + off_o, numirr(ik))
               vm(:) = -zimag*(vm(:) - nlvm(:))/del
               do ix = 1, 3
                 V(row, ix) = vm(ix)
