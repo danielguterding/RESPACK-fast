@@ -8,11 +8,16 @@ module m_band_sum
   private
   public :: band_sum_begin, band_sum_collect, band_sum_enabled
   logical, protected :: band_sum_enabled = .false.
+  logical, protected, public :: band_sum_shift = .false.
+  real(real64), protected, public :: parent_fermi = 0.0_real64
   integer, save :: base = 0, last = 0
 contains
   subroutine band_sum_begin(comm, rank, groups, mode, nf, crpa, npoints, ncalc, &
-                            nband, nocc, skip, nvir, inside, offset, width, async_eps)
-    use mpi, only: MPI_Bcast, MPI_INTEGER, MPI_SUCCESS
+                            nband, nocc, skip, nvir, inside, offset, width, async_eps, &
+                            fast, fermi, bmin, bmax)
+    use mpi, only: MPI_Bcast, MPI_INTEGER, MPI_SUCCESS, MPI_DOUBLE_PRECISION
+    integer, intent(in) :: fast
+    real(real64), intent(in) :: fermi, bmin(:), bmax(:)
     integer, intent(in) :: comm, rank, groups, mode, nf, crpa, npoints, ncalc, nband, nocc
     integer, intent(in) :: inside(:)
     integer, allocatable, intent(in) :: offset(:), width(:)
@@ -57,13 +62,40 @@ contains
     if (.not. allocated(offset) .or. .not. allocated(width)) error stop 'band_sum: missing projection'
     if (any(offset < 0) .or. any(width < 0) .or. any(offset+width > last)) &
       error stop 'band_sum: projected bands exceed the cutoff'
+    if (.not. ieee_is_finite(fermi)) error stop 'band_sum: nonfinite Fermi energy'
     if (base > 0) then
-      if (base <= nocc .or. base >= last .or. any(offset+width > base)) &
+      if (rank == 0) then
+        open(newunit=u, file='parent-sum/fermi', status='old', action='read')
+        read(u,*) parent_fermi
+        close(u)
+      end if
+      call MPI_Bcast(parent_fermi, 1, MPI_DOUBLE_PRECISION, 0, comm, stat)
+      if (stat /= MPI_SUCCESS .or. .not. ieee_is_finite(parent_fermi)) error stop 'band_sum: invalid parent Fermi energy'
+    end if
+    ! A repeated cutoff requests a replacement of the partial-band weights.
+    ! WindowInside has already been checked at the new level. Recover its
+    ! values at the old one using the same inequalities as judge_FermiInside.
+    band_sum_shift = base == last
+    if (band_sum_shift) then
+      if (fast /= 1 .or. skip >= nocc .or. parent_fermi == fermi) &
+        error stop 'band_sum: require flg_fast=1, partial occupation and a changed Fermi level'
+      if (any(bmax(:skip) >= parent_fermi) .or. any(bmin(skip+1:nocc) > parent_fermi) .or. &
+          any(bmax(skip+1:nocc) < parent_fermi) .or. any(bmin(nocc+1:) <= parent_fermi)) &
+        error stop 'band_sum: Fermi shift changes occupation classes'
+      if (rank == 0) write(*,'(a,2(1x,es26.17e3))') 'band_sum old new Fermi (Ha)', parent_fermi, fermi
+    else if (base > 0) then
+      if (fermi /= parent_fermi) error stop 'band_sum: Fermi level changed in a band extension'
+      if (base <= nocc .or. base > last .or. any(offset+width > base)) &
         error stop 'band_sum: parent must contain the occupied and projected bands'
       ! Keep the original N_occ. The virtual reads and global indices use
       ! N_docc as the number of records to skip in the wave function file.
       skip = base
       nvir = last-base
+    end if
+    if (rank == 0) then
+      open(newunit=u, file='dir-sum/fermi', status='new', action='write')
+      write(u,'(es26.17e3)') fermi
+      close(u)
     end if
     async_eps = 0
     if (rank == 0) write(*,'(a,4(1x,i0))') 'band_sum occupied skip count base', nocc, skip, nvir, base

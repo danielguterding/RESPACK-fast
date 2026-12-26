@@ -37,6 +37,7 @@ module m_chi_fast
   use, intrinsic :: iso_c_binding
   use omp_lib
   use m_tetrahedron_fast, only: ttrhdrn_chi0_pm
+  use m_band_sum, only: band_sum_shift, parent_fermi
   implicit none
   include 'fftw3.f03'
   private
@@ -1247,10 +1248,11 @@ contains
       complex(8), intent(inout) :: Wo(:, :)
       !$omp parallel default(shared)
       block
-        complex(8), allocatable :: e1(:), e2(:), xow(:, :), ca1(:)
+        complex(8), allocatable :: e1(:), e2(:), xow(:, :), ca1(:), prior(:, :)
         complex(8) :: fac
         integer :: lp, ip, jb, ib, ik, ikq, row
         allocate(e1(NTK), e2(NTK), xow(nen, NTK), ca1(4*nen))
+        if (band_sum_shift) allocate(prior(nen, NTK))
         !$omp do schedule(dynamic,1)
         do lp = lpa, lpb
           ip = tpairs(tstart(itl) + lp - 1)
@@ -1263,6 +1265,14 @@ contains
           xow = zzero
           ca1 = zzero
           call ttrhdrn_chi0_pm(dmna, dmnr, nkb1, nkb2, nkb3, imt1, e1, e2, Ef, Ef, delt, nen, em, ca1, xow)
+          if (band_sum_shift) then
+            ! Reuse the density products. Only the Fermi cuts differ.
+            prior = zzero
+            ca1 = zzero
+            call ttrhdrn_chi0_pm(dmna, dmnr, nkb1, nkb2, nkb3, imt1, e1, e2, &
+                                  parent_fermi, parent_fermi, delt, nen, em, ca1, prior)
+            xow = xow - prior
+          end if
           do ik = 1, NTK
             ikq = kpq(ik)
             row = ik + NTK*(lp - 1)
@@ -1272,6 +1282,7 @@ contains
         end do
         !$omp end do
         deallocate(e1, e2, xow, ca1)
+        if (allocated(prior)) deallocate(prior)
       end block
       !$omp end parallel
     end subroutine phase_b

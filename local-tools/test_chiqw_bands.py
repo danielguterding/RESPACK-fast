@@ -126,6 +126,36 @@ def main():
             direct(source, source/'direct', program, launcher, template)
             compare(source/'direct', folder, 1.e-10)
 
+        # Shift the Fermi level at fixed band cutoff, then extend that sum.
+        # The template can be taken from the previous run verbatim.
+        shifted = base/'shift'
+        old_input = (parent/'input.in').read_text()
+        scan.run(full, old_input, program, launcher, shifted, [8, 10], parent, shift_ef=.45)
+        for end in (8, 10):
+            ref = base/f'direct-shift{end}'
+            direct(full, ref, program, launcher, scan.band_input(scan.shift_input(template, .45), end))
+            compare(ref, shifted/f'b{end}', 1.e-10)
+        # Reuse the shifted checkpoint for a second shift in the opposite direction.
+        last = shifted/'b10'
+        scan.run(full, (last/'input.in').read_text(), program, launcher, base/'back',
+                 [10], last, shift_ef=0.)
+        compare(full/'direct', base/'back/b10', 1.e-10)
+        if abs(scan.threshold(last)['hartree'] - .45/27.21151) > 1.e-13:
+            raise AssertionError('Fermi shift must be in eV')
+
+        # Reject both a gap and a different partial band. Merely checking
+        # the number of partial bands would miss the second change.
+        for value, expected in [(3., 'require flg_fast=1, partial occupation'),
+                                (.18*27.21151, 'Fermi shift changes occupation classes')]:
+            bad = base/f'bad{value}'
+            try:
+                scan.run(full, old_input, program, launcher, bad, [8], parent, shift_ef=value)
+            except subprocess.CalledProcessError:
+                if 'band_sum: '+expected not in (bad/'b8/log.chiqw').read_text():
+                    raise
+            else:
+                raise AssertionError('Accepted a change in occupation class')
+
         # Rebuild a second pair of smaller spheres independently. Compare
         # against all three Gamma files and every nonzero momentum.
         xp = np
@@ -157,6 +187,11 @@ def main():
         wave.write_bytes(modified)
         reject('Common states')
         wave.write_bytes(original)
+        level = parent/'dir-sum/fermi'
+        initial = level.read_bytes()
+        level.write_text('0.001\n')
+        reject('Parent Fermi energy')
+        level.write_bytes(initial)
         response = parent/'dir-sum/q002.bin'
         data = bytearray(response.read_bytes())
         data[-1] ^= 1

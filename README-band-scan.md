@@ -87,6 +87,52 @@ frequency. Its internal `RESPACK_BAND_SUM=1` switch is set by the
 driver. Use the driver for the input checks. Asynchronous inversion
 is disabled during a scan.
 
+## Changing the Fermi level
+
+For `flg_fast=1` at a fixed band limit, a second use of the checkpoint
+is to vary `shift_ef`. This option is useful for testing how occupations
+affect the response of a metal. Determine the physical Fermi level
+separately. The driver accepts the new **absolute** shift in eV
+relative to the Fermi level in `dat.bandcalc`. It uses RESPACK's
+conversion of 27.21151 eV per Hartree. The template must match the
+parent. For example, to replace its shift by 0.001 eV, use
+
+```bash
+python3 util/scan_bands.py model scan/b600/input.in shifted --bands 600 800 \
+  --parent scan/b600 --shift-ef 0.001 --program build/cuda/src/chiqw/calc_chiqw \
+  --launcher "mpirun -np 2 --bind-to none"
+```
+
+Repeat the parent band limit first. If more limits follow, they extend
+the new response at the new level. Keep any `shift_ef` assignment on
+its own line. The program writes the actual Fermi energy in Hartree in
+`dir-sum/fermi` with round-trip precision. The driver checks this file
+before and after each use of a checkpoint.
+
+This optimization requires that both Fermi levels classify **each**
+band in the same way, with at least one partially occupied band.
+A band is full if its maximum is strictly below the level, empty if
+its minimum is strictly above it, and partially occupied otherwise.
+The check uses extrema over the supplied k points, as in
+`judge_FermiInside`. If a band changes class, run a new sum at the
+new level.
+
+To see why reuse works, consider a transition from a full band to an
+empty one. Neither Fermi cut removes any part of a tetrahedron at
+either level. The linear interpolants are convex combinations of
+vertex energies. The gap, matrix elements and band-cRPA factors are
+unchanged. Only transitions touching a partially occupied band can
+have a different weight. For those pairs calculate the two weights
+with the same tetrahedra and broadening, take their difference,
+and apply the existing response kernel once. Add the saved response
+before inversion. The calculation retains the usual band-cRPA rules
+for intraband transitions at Gamma.
+
+The update can save many pair FFTs. It still reads the wave functions
+and performs the dielectric inversions. Subtracting nearby weights
+can lose relative precision in a very small change. Compare against
+a fresh calculation at one or more endpoints.
+
 ## Limits and verification
 
 * Use scalar states, ordered occupations and the standard RESPACK
@@ -103,7 +149,8 @@ is disabled during a scan.
 * A split band scan tests numerical convergence at fixed inputs.
   Keep a direct calculation for an independent spot check. Changes
   of mesh, orbitals, exclusions, Fermi level, response parameters or
-  precision settings require a fresh sum.
+  precision settings require a fresh sum, with the Fermi-level
+  exception described above.
 
 For a small integration test, run
 
@@ -116,7 +163,9 @@ Use the CUDA executable with `--gpu` for GPU screening. Add
 `--gpu-reduction` if CuPy is available. The test generates a synthetic
 $3^3$ example with one partially filled band. It compares all 16
 dielectric blocks with direct calculations after two band extensions
-and two cutoff reductions. It checks rejection of an altered wave
-function at the last k point and a corrupted checkpoint. On two
-CPU ranks the four maximum differences were below $5\times10^{-16}$.
+and two cutoff reductions. It also checks a Fermi shift followed by
+another band extension and a shift back. It tests rejection of changed
+occupation classes, an altered wave function at the last k point and
+corrupt checkpoints. On two CPU ranks the seven maximum differences
+were below $5\times10^{-16}$.
 Added 26 December 2026 on `gpu-screening` under GPLv3.

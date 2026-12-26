@@ -1010,7 +1010,8 @@
       N_vir=N_uocc+N_pocc
       call band_sum_begin(comm_glb,myrank_glb,num_of_comm,
      + flg_calc_type,nen,flg_cRPA_band,Nk_irr,Nq_irr,N_CALC_BAND,
-     + N_occ,N_docc,N_vir,WindowInside,Ns,Nb,flg_async_eps)
+     + N_occ,N_docc,N_vir,WindowInside,Ns,Nb,flg_async_eps,
+     + flg_fast,FermiEnergy,band_min,band_max)
       if(myrank_glb.eq.MPI_io_rank)then 
        write(6,*)'N_occ=',N_occ 
        write(6,*)'N_vir=',N_vir  
@@ -1474,7 +1475,8 @@
 !constrained excitation 
          bci=EV_AVE(ib) 
          bcj=EO_AVE(jb) 
-         if(abs(bci-bcj)>=delta_ex)cycle 
+         if(abs(bci-bcj)>=delta_ex)cycle
+         if(band_sum_shift.and.fs1/=1.and.fs2/=1)cycle
 !--
 !         if(myrank.eq.0)then 
 !          write(6,*) abs(bci-bcj)*au,delta_ex*au  
@@ -1775,7 +1777,8 @@
 !constrained excitation 
         bci=EV_AVE(ib) 
         bcj=EO_AVE(jb) 
-        if(abs(bci-bcj)>=delta_ex)cycle 
+        if(abs(bci-bcj)>=delta_ex)cycle
+        if(band_sum_shift.and.fs1/=1.and.fs2/=1)cycle
 !--
 !        if(myrank.eq.0)then 
 !         write(6,*) abs(bci-bcj)*au,delta_ex*au  

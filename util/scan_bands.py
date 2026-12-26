@@ -29,20 +29,30 @@ def digest(path):
     return value.hexdigest()
 
 
-def band_input(template, end):
-    """Only alter the band limit in a conventional line-oriented namelist."""
+def replace_value(template, key, value, number):
+    """Edit one conventional, line-oriented namelist assignment."""
     clean = re.sub(r'!.*', '', template)
     require(len(re.findall(r'(?i)&param_chiqw\b', clean)) == 1, 'Expected one &param_chiqw')
-    count = len(re.findall(r'(?i)\bn_calc_band\b', clean))
-    require(count <= 1, 'Duplicate N_calc_band')
+    count = len(re.findall(rf'(?i)\b{key}\b', clean))
+    require(count <= 1, f'Duplicate {key}')
     if count:
-        pattern = r'(?im)^[ \t]*n_calc_band[ \t]*=[ \t]*\d+[ \t]*,?[ \t]*(?:!.*)?$'
+        pattern = rf'(?im)^[ \t]*{key}[ \t]*=[ \t]*{number}[ \t]*,?[ \t]*(?:!.*)?(?:\n|\Z)'
         template, removed = re.subn(pattern, '', template)
-        require(removed == 1, 'Put N_calc_band on its own line')
+        require(removed == 1, f'Put {key} on its own line')
     pattern = r'(?im)^[ \t]*&param_chiqw[ \t]*(?:!.*)?$'
-    result, edits = re.subn(pattern, lambda m: m[0]+'\n N_calc_band = '+str(end), template)
+    result, edits = re.subn(pattern, lambda m: m[0]+f'\n {key} = {value}', template)
     require(edits == 1, 'Put &param_chiqw on its own line')
     return result
+
+
+def band_input(template, end):
+    return replace_value(template, 'N_calc_band', end, r'\d+')
+
+
+def shift_input(template, shift):
+    require(np.isfinite(shift), 'Nonfinite shift_ef')
+    return replace_value(template, 'shift_ef', format(shift, '.17e'),
+                         r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[de][+-]?\d+)?')
 
 
 def points(root):
@@ -107,21 +117,37 @@ def blocks(folder, end):
     return rows
 
 
-def previous(folder, root, template, program, end):
+def threshold(folder):
+    path = folder/'dir-sum/fermi'
+    value = float(path.read_text())
+    require(np.isfinite(value), 'Invalid checkpoint Fermi energy')
+    return dict(hartree=value, sha256=digest(path))
+
+
+def previous(folder, root, template, program, end, reweight=False):
     manifest = folder/'band-sum.json'
     data = json.loads(manifest.read_text())
     base = data['end']
-    require(type(base) is int and 0 < base < end, 'Parent must have fewer bands')
+    if reweight:
+        require(type(base) is int and base == end, 'Reweight at the parent band limit')
+    else:
+        require(type(base) is int and 0 < base < end, 'Parent must have fewer bands')
     require(data['signature'] == signature(root, template, program, base),
             'Common states, input, executable or environment changed')
+    require(data.get('fermi') == threshold(folder), 'Parent Fermi energy changed')
     require(data['blocks'] == blocks(folder, base), 'Parent response changed')
     return base, digest(manifest)
 
 
-def step(root, template, program, launcher, parent, folder, end):
+def step(root, template, program, launcher, parent, folder, end, shift_ef=None):
+    original = template
+    reweight = shift_ef is not None
     base, parent_hash = 0, None
+    if reweight:
+        require(parent is not None, 'Reweighting requires a parent')
+        template = shift_input(template, shift_ef)
     if parent is not None:
-        base, parent_hash = previous(parent, root, template, program, end)
+        base, parent_hash = previous(parent, root, original, program, end, reweight)
     before = signature(root, template, program, end)
     folder.mkdir()
     for name in ('dir-wfn', 'dir-wan'):
@@ -150,18 +176,25 @@ def step(root, template, program, launcher, parent, folder, end):
                 output.append(list(map(int, line.split()[-4:])))
     require(finished and len(output) == 1, f'No verified band sum in {log}')
     occ, skip, count, old = output[0]
-    require(old == base and skip+count == end and
-            ((0 < occ < skip == base) if base else (0 <= skip <= occ < end)),
-            'Unexpected band range')
+    require(old == base and skip+count == end and 0 < occ < end, 'Unexpected band range')
+    if reweight:
+        require(0 <= skip < occ and threshold(folder) != threshold(parent),
+                'Expected a changed threshold and partial occupation')
+    elif base:
+        require(occ < skip == base and threshold(folder) == threshold(parent),
+                'Expected only new empty states at fixed Fermi level')
+    else:
+        require(0 <= skip <= occ, 'Unexpected virtual band offset')
     require(np.array_equal(numbers(folder/'dir-eps/dat.wgrid'), [1., 0., 0.]),
             'Expected one static dielectric frequency')
     require(before == signature(root, template, program, end) and digest(inp) == before['input'],
             'Inputs changed during the calculation')
     if parent is not None:
-        require((base, parent_hash) == previous(parent, root, template, program, end),
+        require((base, parent_hash) == previous(parent, root, original, program, end, reweight),
                 'Parent changed during the calculation')
     result = dict(base=base, end=end, occupied=occ, skip=skip, count=count,
                   parent=str(parent) if parent else None, parent_sha256=parent_hash,
+                  fermi=threshold(folder), reweight=reweight,
                   signature=before, command=command, blocks=blocks(folder, end))
     with (folder/'band-sum.json').open('x') as out:
         json.dump(result, out, indent=2, allow_nan=False)
@@ -169,14 +202,17 @@ def step(root, template, program, launcher, parent, folder, end):
     return result
 
 
-def run(root, template, program, launcher, output, bands, parent=None):
+def run(root, template, program, launcher, output, bands, parent=None, shift_ef=None):
     require(bands and sorted(set(bands)) == bands and bands[0] > 0, 'Use increasing band limits')
     root = root.resolve(strict=True)
     program = program.resolve(strict=True)
     output.mkdir()
     for end in bands:
         folder = output/f'b{end}'
-        step(root, template, program, launcher, parent, folder, end)
+        step(root, template, program, launcher, parent, folder, end, shift_ef)
+        if shift_ef is not None:
+            template = shift_input(template, shift_ef)
+            shift_ef = None
         print(f'Completed {folder}', flush=True)
         parent = folder.resolve(strict=True)
 
@@ -188,6 +224,8 @@ def main():
     parser.add_argument('output', type=Path, help='New directory for all steps')
     parser.add_argument('--bands', nargs='+', type=int, required=True, help='Increasing band limits')
     parser.add_argument('--parent', type=Path, help='Completed, compatible scan directory, e.g. prior/b500')
+    parser.add_argument('--shift-ef', type=float,
+                        help='New absolute shift_ef in eV. Repeat the parent band limit first.')
     parser.add_argument('--program', default='calc_chiqw', help='Executable, absolute path or on PATH')
     parser.add_argument('--launcher', default='', help='MPI command, e.g. "mpirun -np 2"')
     args = parser.parse_args()
@@ -195,8 +233,10 @@ def main():
     if not program:
         parser.error('Cannot find calc_chiqw, supply --program')
     parent = args.parent.resolve(strict=True) if args.parent else None
+    if args.shift_ef is not None and not parent:
+        parser.error('--shift-ef requires --parent')
     run(args.source, args.input.read_text(), Path(program), shlex.split(args.launcher),
-        args.output, args.bands, parent)
+        args.output, args.bands, parent, args.shift_ef)
 
 
 if __name__ == '__main__':

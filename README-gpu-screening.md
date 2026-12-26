@@ -10,7 +10,8 @@ files of either a CPU or a GPU calculation. For cutoff scans,
 [reduce an existing static inverse](README-reduce-eps.md) to several
 smaller dielectric cutoffs with one GPU. For increasing band limits,
 [reuse the static band sum](README-band-scan.md) and compute just the
-additional transitions.
+additional transitions. For [small Fermi-level changes](README-band-scan.md#changing-the-fermi-level),
+update only transitions touching partially occupied bands.
 
 | Setting | Operation | Requirements |
 |---|---|---|
