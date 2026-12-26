@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Compare matrix-free charge intervals to independent dense calc_chiqw calculations."""
+import argparse
+from dataclasses import replace
+from itertools import permutations
+import os
+from pathlib import Path
+import shlex
+import struct
+import tempfile
+
+import numpy as np
+
+from test_chiqw_bands import fixture, record, scan, w4
+from test_chiqw_velocity import write_table
+from test_screening_chain import wannier
+import probe_eps_gpu as probe
+from static_response import Model, Response, negative_cost, translated
+
+
+def fractional(path, denominator=3):
+    """Replace identity-only stars by permutations about a displaced origin."""
+    wave = path/'dir-wfn'
+    points = np.rint(3*np.loadtxt(wave/'dat.sample-k', skiprows=1)).astype(int)
+    # Choose one representative for each orbit under permutations and reversal.
+    ops = []
+    center = np.array([0, 1, 2])
+    for p in permutations(range(3)):
+        rot = np.eye(3, dtype=int)[list(p)]
+        ops.append(np.r_[rot.T.ravel(), (center-rot@center) % denominator])
+    seen, keep = set(), []
+    for i, point in enumerate(points):
+        key = min(tuple(sorted(sign*point)) for sign in (-1, 1))
+        if key not in seen:
+            seen.add(key)
+            keep.append(i)
+    assert len(keep) == 6 and keep[0] == 0
+    data = []
+    with (wave/'dat.wfn').open('rb') as f, (wave/'dat.kg').open() as indices:
+        assert f.read(12) == struct.pack('<iii', 4, 1, 4)
+        for i in range(len(points)):
+            n = int(indices.readline())
+            g = np.loadtxt(indices, dtype=int, max_rows=n)
+            x = np.stack([np.concatenate(list(w4.chunks(f, n))) for _ in range(10)])
+            if i in keep:
+                data.append((g, x))
+    np.savetxt(wave/'dat.sample-k', points[keep]/3., header=str(len(keep)), comments='')
+    e = np.loadtxt(wave/'dat.eigenvalue', skiprows=1).reshape(-1, 10)
+    np.savetxt(wave/'dat.eigenvalue', e[keep].ravel(), header='10', comments='')
+    np.savetxt(wave/'dat.nkm', [len(g) for g, _ in data], fmt='%d')
+    with (wave/'dat.symmetry').open('w') as f:
+        f.write(f'{len(ops)}\n{denominator}\n')
+        for op in ops:
+            f.write(' '.join(map(str, op[:9]))+'\n'+' '.join(map(str, op[9:]))+'\n')
+    groups = w4.expand(points[keep]/3., np.array([3]*3), np.array(ops), np.eye(3))
+    with (wave/'dat.wfn').open('wb') as f, (wave/'dat.kg').open('w') as indices, \
+            (path/'dir-wan/dat.wan').open('wb') as wan:
+        record(f, struct.pack('<i', 1))
+        record(wan, struct.pack('<i', 3))
+        for (g, x), group in zip(data, groups):
+            # Also check a non-sorted dat.wfn / dat.kg order.
+            indices.write(str(len(g))+'\n')
+            np.savetxt(indices, g[::-1], fmt='%d')
+            for band in x:
+                record(f, band[::-1].astype('<c16').tobytes())
+            orbitals = np.stack([x[2], .6*x[3]+.8*x[4], x[5]])
+            for member in group:
+                y = orbitals*member.phase(g, denominator)
+                if member.reversal == -1:
+                    y = y.conj()
+                record(wan, y[:, w4.sorted_rows(member.positive(g))].astype('<c16').tobytes())
+
+
+def check_forms():
+    rng = np.random.default_rng(433)
+
+    def z(*size):
+        return rng.normal(size=size)+1j*rng.normal(size=size)
+
+    for _ in range(20):
+        u, v = z(14, 14), z(14, 14)
+        a = .45*np.eye(14)+u@u.conj().T+(v-v.conj().T)
+        x, y = z(14, 4), z(14, 8)
+        out = np.hstack((a@y[:, :4], a.conj().T@y[:, 4:]))
+        values, _ = probe.forms(x, y, out, .45, np)
+        exact = np.sum(x.conj()*(np.linalg.solve(a, x)-x), axis=0).real
+        assert np.all(abs(exact-values[0]) <= values[1]+1.e-12)
+    loss = negative_cost(np.array([[.2, -.1j], [-.03, .4]]), np.array([0., .5]),
+                         np.eye(2)[::-1], np.eye(2), np.eye(2), np)
+    assert abs(loss-.03*1.25) < 1.e-14
+    mesh = np.array([4, 3, 5])
+    zone = np.indices(mesh).reshape(3, -1).T-(mesh-1)//2
+    for q in zone:
+        j, shift = translated(zone, mesh, q)
+        assert np.array_equal(zone+q, zone[j]+shift*mesh)
+    print('Rectangular wrap, nonnormal residuals and negative weights passed')
+
+
+def dense_check(small, large, program, xp, panels):
+    mesh = [3]*3
+    a, b = [w4.run(root, mesh, selection='1-2', xp=np) for root in (small, large)]
+    for contrast in (None, 2):
+        def form(y):
+            if contrast is None:
+                return y[0, 0, 0, 0].real
+            return .5*(y[0, 0, 0, 0]+y[1, 1, 1, 1]-y[0, 0, 1, 1]-y[1, 1, 0, 0]).real
+
+        cols = panels if contrast else 0
+        doc = probe.run(small, mesh, 2.71, program, contrast=contrast, iterations=3, goal_meV=1.e-7,
+                        source_tolerance=1.e-8, dielectric_columns=cols, batch=3, xp=xp)
+        old, target = form(a['W']), form(b['W'])
+        old_lo, old_hi = doc['source_interval_eV']
+        d_lo, d_hi = doc['change_eV']
+        assert old_lo-1.e-12 <= old <= old_hi+1.e-12
+        assert d_lo-1.e-12 <= target-old <= d_hi+1.e-12
+        assert abs(doc['change_half_width_meV']-500*(d_hi-d_lo)) < 1.e-11
+        lo, hi = doc['interval_eV']
+        assert doc['complete'] and doc['goal_reached'] and len(doc['blocks']) == 14
+        assert abs(doc['bare_eV']-form(a['V'])) <= 1.e-12 and abs(doc['source_eV']-form(a['W'])) <= 1.e-11
+        assert lo-1.e-12 <= target <= hi+1.e-12 and abs(doc['source_eV']-target) > 1.e-6
+        print(f'Contrast {contrast}: direct {target:.14g} eV in [{lo:.14g}, {hi:.14g}] eV', flush=True)
+
+
+def check_matrices(root, program, xp):
+    """Use every column of each independently computed inverse and its adjoint."""
+    model = Model(root, [3]*3)
+    worst = 0.
+    for i, star in enumerate(model.stars):
+        op = Response(model, i, 1.64, (10, 10, 10), 3, program, None, xp)
+        for axis, f in enumerate(star.blocks):
+            inv = w4.inverse(replace(star, blocks=[f]), xp)
+            yz = xp.hstack((inv, inv.conj().T))
+            action, _ = op.apply(yz, axis)
+            error = float(xp.max(abs(action-xp.hstack([xp.eye(len(inv))]*2))))
+            worst = max(worst, error)
+            if error > 1.e-9:
+                raise ArithmeticError(f'Matrix-free action differs at q={i+1}, axis={axis+1}: {error}')
+    print(f'Checked all {len(model.stars)+2} blocks and adjoints, largest error {worst:.6g}', flush=True)
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('--program', type=Path, default=Path('build/cpu/src/chiqw/calc_chiqw'))
+    cli.add_argument('--weights', type=Path)
+    cli.add_argument('--launcher', default='mpiexec -np 2 --bind-to none')
+    cli.add_argument('--cupy', action='store_true')
+    args = cli.parse_args()
+    helper = (args.weights or args.program.with_name('calc_chiqw_weights')).resolve(strict=True)
+    if args.cupy:
+        import cupy as xp
+    else:
+        xp = np
+    check_forms()
+    for key in list(os.environ):
+        if key.startswith('RESPACK_'):
+            del os.environ[key]
+    with tempfile.TemporaryDirectory() as work:
+        base = Path(work)
+        sym = base/'symmetry'
+        fixture(sym)
+        wannier(sym)
+        fractional(sym)
+        scan.run(sym, (sym/'input.in').read_text().replace('2.71', '1.64'), args.program,
+                 shlex.split(args.launcher), base/'rotated', [10])
+        check_matrices(base/'rotated/b10', helper, xp)
+        states = base/'states'
+        fixture(states)
+        wannier(states)
+        table = base/'velocity.bin'
+        write_table(states, table)
+        os.environ['RESPACK_VELOCITY_FILE'] = str(table.resolve())
+        os.environ['RESPACK_STATIC_SERIES'] = '1'
+        inp = (states/'input.in').read_text()
+        scan.run(states, inp.replace('2.71', '1.64'), args.program,
+                 shlex.split(args.launcher), base/'low', [8, 10])
+        scan.run(states, inp, args.program, shlex.split(args.launcher), base/'high', [10])
+        low = base/'low/b10'
+        dense_check(low, base/'high/b10', helper, xp, 3)
+        # Expected refusals. The source files are private to this temporary directory.
+        for file in (table, states/'dir-wan/dat.umat', states/'dir-wfn/dat.wfn'):
+            original = file.read_bytes()
+            try:
+                file.write_bytes(original[:-17])
+                try:
+                    Model(low, [3]*3)
+                except (ValueError, RuntimeError):
+                    continue
+                raise AssertionError(f'Accepted damaged {file.name}')
+            finally:
+                file.write_bytes(original)
+    print('Matrix-free screening checks passed', xp.__name__)
+
+
+if __name__ == '__main__':
+    main()

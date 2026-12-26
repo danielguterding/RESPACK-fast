@@ -47,6 +47,8 @@ Each step produces a separate run directory, here `scan/b400`,
 the links as read-only. Check `band-sum.json` for successful completion.
 The [cutoff utility](README-reduce-eps.md) and [tensor
 utility](README-w4-gpu.md) can read the usual dielectric files directly.
+Each completed point is also a starting guess for the
+[larger-cutoff probe](README-probe-eps.md).
 
 To continue, use a new output directory and name a completed parent.
 This works for additional bands in the same spectrum or a longer

@@ -10,7 +10,9 @@ files of either a CPU or a GPU calculation. To limit device memory
 use [streamed columns](README-w4-gpu.md#streaming-a-large-dielectric-matrix)
 in the tensor step. For cutoff scans,
 [reduce an existing static inverse](README-reduce-eps.md) to several
-smaller dielectric cutoffs with one GPU. For increasing band limits,
+smaller dielectric cutoffs with one GPU. Use a
+[matrix-free probe](README-probe-eps.md) to check a larger dielectric
+cutoff for selected interactions. For increasing band limits,
 [reuse the static band sum](README-band-scan.md) and compute just the
 additional transitions. For [small Fermi-level changes](README-band-scan.md#changing-the-fermi-level),
 update only transitions touching partially occupied bands. The

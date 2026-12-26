@@ -1,0 +1,335 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Matrix-free action of a scalar, static RESPACK band-cRPA dielectric."""
+from math import prod
+from pathlib import Path
+import hashlib
+import json
+import struct
+import subprocess
+import tempfile
+
+import numpy as np
+
+from calc_w4_gpu import geometry, host, indices, numbers, require, space
+from scan_bands import digest, threshold, velocity_hash, wave_hash
+
+
+def probabilities(path, count, n, nw):
+    """Band weights of the full exclusion space in dat.umat, for every k."""
+    window = numbers(path/'dat.ns-nb', np.int64).reshape(-1, 2)
+    require(len(window) == count and window.min() >= 0 and np.all(window[:, 1] >= nw)
+            and max(int(start)+int(width) for start, width in window) <= n, 'Invalid Wannier windows')
+    text = (path/'dat.umat').read_text().translate(str.maketrans('(),dD', '   eE'))
+    table = np.array(text.split(), dtype=np.float64)
+    require(nw > 0 and table[0] == nw and table.size == 1+2*nw*int(window[:, 1].sum())
+            and np.isfinite(table).all(), 'Inconsistent dat.umat')
+    coeff = table[1:].view(np.complex128).reshape(-1, nw)
+    out = np.zeros((count, n))
+    pos = 0
+    for k, (offset, width) in enumerate(window):
+        u = coeff[pos:pos+width]
+        require(np.linalg.norm(u.conj().T@u-np.eye(nw), np.inf) < 1.e-7, 'Nonorthonormal dat.umat')
+        out[k, offset:offset+width] = (abs(u)**2).sum(axis=1)
+        pos += width
+    return out
+
+
+def wave_rows(path, sizes, extent, used):
+    """Memory map band records in the original unsorted basis, not dat.wan order."""
+    raw = numbers(path/'dat.kg', np.int64)
+    src = path/'dat.wfn'
+    p, offset = 0, 12
+    for length in sizes:
+        length = int(length)
+        require(raw[p] == length, 'Inconsistent wave basis')
+        g = raw[p+1:p+1+3*length].reshape(-1, 3)
+        rec = np.dtype([('a', '<i4'), ('data', '<c16', (length,)), ('b', '<i4')])
+        buf = np.memmap(src, mode='r', dtype=rec, shape=(used,), offset=offset)
+        require(np.all(buf['a'] == 16*length) and np.all(buf['b'] == 16*length),
+                'Expected one complex record per band')
+        yield g, buf['data']
+        offset += extent*rec.itemsize
+        p += 1+3*length
+    require(p == len(raw) and offset == src.stat().st_size, 'Unexpected wave-function records')
+
+
+def translated(zone, mesh, point):
+    """Destination indices and G shift satisfying k+q=k_final+shift."""
+    raw = zone+point
+    final = mesh//2-(mesh//2-raw) % mesh
+    ids = {tuple(x): i for i, x in enumerate(zone)}
+    require(len(ids) == len(zone) == prod(map(int, mesh)), 'Incomplete k grid')
+    return np.array([ids[tuple(x)] for x in final]), (raw-final)//mesh
+
+
+class Model:
+    """Inputs verified against the actual prefix used for the small-sphere scan."""
+
+    def __init__(self, path, mesh, velocity=None):
+        self.path = path
+        self.mesh = mesh = np.asarray(mesh)
+        require(mesh.shape == (3,) and mesh.min() > 0 and np.issubdtype(mesh.dtype, np.integer)
+                and mesh.max() <= 65536 and prod(map(int, mesh)) <= (2**31-1)//24, 'Invalid k mesh')
+        self.stars, self.den, self.volume = geometry(path, mesh)
+        self.members = [m for s in self.stars for m in s.members]
+        self.ids = np.array([j for j, s in enumerate(self.stars) for _ in s.members])
+        self.zone = np.stack([m.k for m in self.members])
+        self.index = np.ravel_multi_index((self.zone+(mesh-1)//2).T, tuple(mesh), order='F')
+        wave = path/'dir-wfn'
+        a, b, c = np.loadtxt(wave/'dat.lattice')
+        cross = np.array([np.cross(b, c), np.cross(c, a), np.cross(a, b)])
+        self.rec = cross*(2*np.pi)/np.dot(a, cross[0])
+        self.manifest = manifest = json.loads((path/'band-sum.json').read_text())
+        self.occ, self.n = manifest['occupied'], manifest['end']
+        window = manifest['excitation_window']
+        self.skip = self.n-window['final_bands']
+        self.excitation = float(window['cutoff_Ha'])
+        self.mu = manifest['fermi']['hartree']
+        self.parameters = numbers(path/'dir-eps/dat.ttrhdrn')
+        self.source_cutoff, = numbers(path/'dir-eps/dat.chi_cutoff')
+        self.maximum = numbers(wave/'dat.bandcalc')[0]
+        self.series = manifest['signature']['settings'].get('RESPACK_STATIC_SERIES', '').rstrip() == '1'
+        require(all(type(i) is int for i in [self.skip, self.occ, self.n]) and
+                0 <= self.skip <= self.occ < self.n and self.occ > 0 and self.excitation > 0
+                and self.parameters.shape == (3,) and self.parameters.min() > 0
+                and np.isfinite([self.mu, self.excitation]).all(), 'Invalid integration parameters')
+        self.sizes = numbers(wave/'dat.nkm', np.int64)
+        raw = numbers(wave/'dat.eigenvalue')
+        self.available = int(raw[0])
+        require(raw[0] == self.available and self.n <= self.available, 'Not enough bands')
+        self.energy = raw[1:].reshape(len(self.stars), self.available)[:, :self.n]
+        require(np.all(self.energy[:, :self.skip] < self.mu) and np.all(self.energy[:, self.occ:] > self.mu)
+                and np.all(self.energy[:, self.skip:self.occ].min(axis=0) <= self.mu)
+                and np.all(self.energy[:, self.skip:self.occ].max(axis=0) >= self.mu),
+                'Band classes differ from the checkpoint')
+        table = manifest.get('velocity_file')
+        require(not velocity or table, 'No external velocity in the source calculation')
+        self.velocity = Path(velocity or table) if table else None
+        self.fingerprints = self.verify()
+        self.states = list(wave_rows(wave, self.sizes, self.available, self.n))
+        if self.velocity:
+            self.read_rotations()
+        with (path/'dir-wan/dat.wan').open('rb') as f:
+            size, self.nw, tail = struct.unpack('<3i', f.read(12))
+        require(size == tail == 4 and self.nw > 0, 'Invalid Wannier header')
+        self.prob = probabilities(path/'dir-wan', len(self.ids), self.n, self.nw)
+
+    def verify(self):
+        path = self.path
+        sig = self.manifest['signature']
+        files = ['dir-wfn/dat.'+s for s in ('lattice', 'symmetry', 'nkm', 'kg', 'sample-k', 'bandcalc')]
+        files += ['dir-wan/dat.umat', 'dir-wan/dat.ns-nb']
+        inputs = {k:digest(path/k) for k in files}
+        require(sig['files'] == inputs and digest(path/'input.in') == sig['input']
+                and self.manifest['fermi'] == threshold(path), 'Changed checkpoint inputs')
+        raw = numbers(path/'dir-wfn/dat.eigenvalue')
+        require(raw[0] == self.available and
+                hashlib.sha256(raw[1:].reshape(len(self.stars), self.available)[:, :self.n]
+                               .astype('<f8').tobytes()).hexdigest() == sig['eigenvalues'],
+                'Changed energy prefix')
+        require(wave_hash(path/'dir-wfn/dat.wfn', self.sizes, self.available, self.n) == sig['wavefunctions'],
+                'Changed scalar wave functions')
+        v = sig['settings'].get('velocity_prefix_sha256')
+        require((velocity_hash(self.velocity, len(self.stars), self.n) if self.velocity else None) == v,
+                'Changed velocity prefix')
+        files = ('dir-wan/dat.wan', 'dir-eps/dat.ttrhdrn', 'dir-eps/dat.wgrid',
+                 'dir-eps/dat.chi_cutoff', 'band-sum.json')
+        return {k:digest(path/k) for k in files}
+
+    def read_rotations(self):
+        nt = len(self.ids)
+        with self.velocity.open('rb') as f:
+            _, self.nvel, self.mvel, _, count = struct.unpack('<5i', f.read(20))
+            require(count == nt and self.mvel >= self.occ, 'Wrong velocity extent')
+            stars = np.fromfile(f, dtype='<i4', count=2*nt).reshape(-1, 2)
+            self.rot = np.fromfile(f, dtype='<f8', count=9*nt).reshape(-1, 3, 3).transpose(0, 2, 1)
+        require(np.array_equal(stars[:, 0], self.ids+1)
+                and np.array_equal(stars[:, 1], [m.reversal for m in self.members])
+                and np.max(abs(self.rot@self.rot.transpose(0, 2, 1)-np.eye(3))) < 1.e-9,
+                'Inconsistent velocity star map')
+
+    def correction(self, k, axis, kinetic):
+        j = self.ids[k]
+        data = np.memmap(self.velocity, mode='r', dtype='<c16', shape=(2, self.mvel, self.nvel, 3),
+                         offset=20+80*len(self.ids)+96*self.mvel*self.nvel*int(j))
+        v = data[:, :self.occ, self.skip:self.n]@self.rot[k, axis]
+        if self.members[k].reversal < 0:
+            v = v.conj()
+        # The omitted intraband pairs have zero weight at Gamma.
+        i = np.arange(self.skip, self.occ)
+        mask = np.ones(kinetic.shape, bool)
+        mask[i, i-self.skip] = False
+        require(np.isfinite(v).all() and np.all(abs(kinetic[mask]-v[0][mask]) < 1.e-9),
+                'Velocity file and wave functions have different gauges')
+        return v[1]
+
+    def weights(self, program, target, gamma, scratch):
+        """Integrate both static signs. Keep the two partially occupied energy tables distinct."""
+        header = np.array([1, *self.mesh, self.n, self.occ, self.skip, gamma, self.series], dtype='<i4')
+        nt = len(self.ids)
+        size = nt*self.occ*(self.n-self.skip)
+        space(scratch, 16*size+8*nt*(1+self.n)+256)
+        with tempfile.TemporaryDirectory(dir=scratch) as work:
+            req, out = Path(work)/'input', Path(work)/'output'
+            with req.open('xb') as f:
+                header.tofile(f)
+                np.r_[self.parameters, self.mu, self.excitation].astype('<f8').tofile(f)
+                self.rec.astype('<f8').tofile(f)
+                (self.index+1).astype('<i4').tofile(f)
+                (target+1).astype('<i4').tofile(f)
+                self.energy[self.ids].T.astype('<f8').tofile(f)
+            subprocess.run([str(program), str(req), str(out)], check=True)
+            require(out.stat().st_size == 36+16*size, 'Incomplete response weights')
+            with out.open('rb') as f:
+                require(np.array_equal(np.fromfile(f, dtype='<i4', count=9), header), 'Wrong grid')
+                return np.fromfile(f, dtype='<c16').reshape(self.n-self.skip, self.occ, nt)
+
+
+def physical(member, g, den):
+    """Full-zone reciprocal wave and multiplier of each irreducible coefficient."""
+    v = member.phase(g, den)
+    if member.reversal < 0:
+        v = v.conj()
+    return member.reversal*member.positive(g), v
+
+
+def normalized_fft(rows, index, shape, xp):
+    """Real-space periodic parts whose squared spatial means are the original norms."""
+    out = xp.zeros((len(rows), prod(shape)), dtype=xp.complex128)
+    out[:, index] = rows
+    return xp.fft.ifftn(out.reshape((len(rows), *shape)), axes=(1, 2, 3))*prod(shape)
+
+
+def device_rows(x, sign, xp):
+    """Upload a large Fortran record table in pieces, conjugating in place for reversal."""
+    a = xp.empty(x.shape, dtype=xp.complex128)
+    for start in range(0, len(x), 256):
+        a[start:start+256] = xp.asarray(np.ascontiguousarray(x[start:start+256]))
+    if sign == -1:
+        a.imag *= -1
+    return a
+
+
+def negative_cost(weight, invg, optical, initial, final, xp):
+    """Trace bound on the loss of positivity from negative real weights."""
+    i, j = np.nonzero(weight.real < 0.)
+    if not len(i):
+        return 0.
+    # Only negative rows can reduce the lower bound. Restrict each
+    # temporary to a few states even for several thousand final bands.
+    def max_square(x, rows):
+        selected = np.unique(rows)
+        return max(float(xp.sum(abs(x[xp.asarray(selected[p:p+32])])**2, axis=1).max())
+                   for p in range(0, len(selected), 32))
+
+    cost = max_square(initial, i)*max_square(final, j)*np.sum(invg**2)
+    if optical is not None:
+        cost += host(xp, abs(optical[xp.asarray(i), xp.asarray(j)])**2)
+    return float(np.sum(-weight.real[i, j]*cost))
+
+
+class Response:
+    """Apply the dielectric and its adjoint in a single pass over occupied states."""
+
+    def __init__(self, model, iq, cutoff, shape, batch, program, scratch, xp):
+        self.model, self.iq, self.xp = model, iq, xp
+        self.shape = tuple(map(int, shape))
+        self.batch = batch
+        require(0 <= iq < len(model.stars) and batch > 0 and len(self.shape) == 3 and min(self.shape) > 0,
+                'Invalid momentum or grid')
+        star = model.stars[iq]
+        self.gamma = len(star.blocks) == 3
+        self.keep = np.flatnonzero(star.norm2 <= cutoff)
+        self.low = np.flatnonzero(star.norm2[self.keep] <= model.source_cutoff)
+        require(np.array_equal(self.keep[self.low], star.keep), 'Target omits some original rows')
+        norm = np.sqrt(star.norm2[self.keep])
+        self.invg = np.divide(1., norm, out=np.zeros_like(norm), where=norm != 0.)
+        self.idx = self.index(star.g[self.keep])
+        self.zero = None
+        if self.gamma:
+            self.zero, = np.flatnonzero(norm == 0.)
+        q = np.rint(star.q*model.mesh).astype(np.int64)
+        self.dest, self.shift = translated(model.zone, model.mesh, q)
+        self.weights = model.weights(program, self.dest, self.gamma, scratch)
+        require(np.isfinite(self.weights).all(), 'Nonfinite integration weights')
+        self.scale = -8*np.pi/model.volume
+        self.order = sorted(range(len(model.zone)),
+                            key=lambda k: (model.ids[self.dest[k]], model.members[self.dest[k]].reversal))
+
+    def index(self, g):
+        idx = indices(g, self.shape)
+        require(len(np.unique(idx)) == len(idx), 'Aliased plane waves')
+        return self.xp.asarray(idx)
+
+    def optical(self, axis, k, g, initial, final):
+        xp, m = self.xp, self.model
+        kinetic = ((initial*xp.asarray(g@m.rec[:, axis])).conj()@final.T).conj()
+        if m.velocity:
+            kinetic += xp.asarray(m.correction(k, axis, host(xp, kinetic)))
+        e = m.energy[m.ids[k]]
+        gap = xp.asarray(e[None, m.skip:]-e[:m.occ, None])
+        keep = abs(gap) > m.parameters[0]
+        return xp.where(keep, kinetic/xp.where(keep, gap, 1.), 0.)
+
+    def apply(self, yz, axis):
+        """Columns 0:t use A and t:2t use A*. Return the actions and a lower bound for Re A."""
+        xp, m = self.xp, self.model
+        require(yz.ndim == 2 and yz.shape[0] == len(self.keep) and yz.shape[1] > 0
+                and yz.shape[1] % 2 == 0 and 0 <= axis < (3 if self.gamma else 1)
+                and yz.dtype == xp.complex128 and bool(xp.isfinite(yz).all()), 'Bad trial columns or axis')
+        nc = yz.shape[1]
+        inv = xp.asarray(self.invg)
+        pot = normalized_fft(yz.T*inv, self.idx, self.shape, xp)
+        total = xp.zeros_like(pot)
+        head = xp.zeros(nc, dtype=xp.complex128)
+        loss = 0.
+        previous, virtual = None, None
+        for k in self.order:
+            l = self.dest[k]
+            i, j = m.ids[k], m.ids[l]
+            member, target = m.members[k], m.members[l]
+            key = (j, target.reversal)
+            g, coeff = m.states[i]
+            gv, other = m.states[j]
+            if key != previous:
+                del virtual
+                virtual = device_rows(other[m.skip:], target.reversal, xp)
+                previous = key
+            occ = device_rows(coeff[:m.occ], member.reversal, xp)
+            a, pa = physical(member, g, m.den)
+            b, pb = physical(target, gv, m.den)
+            ia, ib = self.index(a), self.index(b-self.shift[k])
+            pa, pb = xp.asarray(pa), xp.asarray(pb)
+            w = self.scale*self.weights[:, :, k].T*(1.-m.prob[k, :m.occ, None]*m.prob[l, None, m.skip:])
+            opt = self.optical(axis, k, a, occ, virtual) if self.gamma else None
+            loss += negative_cost(w, self.invg, opt, occ, virtual, xp)
+            weight = xp.asarray(w)
+            for start in range(0, m.occ, self.batch):
+                sl = slice(start, min(start+self.batch, m.occ))
+                left = normalized_fft(occ[sl]*pa, ia, self.shape, xp)
+                for col in range(nc):
+                    # Forward product, projection, static weights, then the
+                    # adjoint projection and adjoint of the product FFT.
+                    rhs = xp.fft.fftn(left*pot[col], axes=(1, 2, 3)).reshape(len(left), -1)
+                    src = rhs[:, ib]*pb.conj()/prod(self.shape)
+                    del rhs
+                    amp = (src.conj()@virtual.T).conj()
+                    if self.gamma:
+                        amp += yz[self.zero, col]*opt[sl]
+                    amp *= weight[sl] if col < nc//2 else weight[sl].conj()
+                    if self.gamma:
+                        head[col] += xp.sum(opt[sl].conj()*amp, dtype=xp.complex128)
+                    right = normalized_fft((amp@virtual)*pb, ib, self.shape, xp)
+                    total[col] += (left.conj()*right).sum(axis=0, dtype=xp.complex128)
+                    del right, src, amp
+                del left
+            del occ, opt, weight
+        del virtual, pot
+        output = yz.copy()
+        for col in range(nc):
+            output[:, col] += xp.fft.fftn(total[col]).ravel()[self.idx]*inv/prod(self.shape)
+        if self.gamma:
+            output[self.zero, :] += head
+        require(0 <= loss < 1 and bool(xp.isfinite(output).all()),
+                'Lost positivity or nonfinite dielectric action')
+        return output, 1.-loss

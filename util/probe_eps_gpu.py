@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Test a larger static dielectric sphere for a Wannier charge or neutral contrast.
+
+Use one completed scan_bands.py checkpoint. Apply the larger dielectric
+and its adjoint on one GPU or with NumPy. No inverse at the larger
+cutoff is assembled. Report numerical residual intervals in eV.
+"""
+import argparse
+from dataclasses import replace
+import json
+from math import prod
+from pathlib import Path
+import shutil
+import sys
+import time
+
+import numpy as np
+
+import calc_w4_gpu as w4
+from calc_w4_gpu import clear, host, indices, require
+from scan_bands import digest
+from static_response import Model, Response
+
+
+def density(model, shape, orbital, contrast, xp):
+    """Fourier coefficients of one real diagonal density, or a normalized difference."""
+    use = [orbital] if contrast is None else [orbital, contrast]
+    require(all(type(i) is int and 1 <= i <= model.nw for i in use)
+            and len(set(use)) == len(use), 'Supply distinct, one-based orbital numbers')
+    f, _ = w4.orbitals(model.path/'dir-wan/dat.wan', model.stars, model.mesh, shape,
+                       ','.join(map(str, use)), xp)
+    err = float(xp.max(abs((f@f.conj().T)/prod(shape)-xp.eye(len(use)))))
+    require(err < 1.e-7, 'Bad external orbital normalization')
+    real = xp.abs(f[0])**2
+    if contrast is not None:
+        real -= xp.abs(f[1])**2
+        real /= np.sqrt(2.)
+    del f
+    rho = xp.fft.fftn(real.reshape(shape)).ravel()/prod(shape)
+    require(abs(complex(rho[0].item())-int(contrast is None)) < 2.e-7, 'Wrong charge')
+    return host(xp, rho), err
+
+
+def fields(model, iq, op, rho, shape, charged):
+    """External column per star arm. The spherical head is a separate measurement."""
+    star = model.stars[iq]
+    pref = w4.EV*4*np.pi/(model.volume*len(model.zone))
+    scale = np.divide(1., np.sqrt(star.norm2), out=np.zeros_like(star.norm2), where=star.norm2 != 0.)
+    bare, columns, factors = 0., [], []
+    for m in star.members:
+        h = m.k+model.mesh*m.reversal*m.positive(star.g)
+        f = rho[indices(-h, shape)]*scale
+        bare += pref*float(np.vdot(f, f).real)
+        v = (f[op.keep]*m.phase(star.g[op.keep], model.den))
+        columns.append(v.conj() if m.reversal == 1 else v)
+        factors.append(pref)
+    if op.gamma and charged:
+        head = w4.EV*(2/np.pi)*(6*np.pi**2/(model.volume*len(model.zone)))**(1/3)
+        v = np.zeros(len(op.keep), complex)
+        v[op.zero] = 1.
+        bare += head
+        columns.append(v)
+        factors.append(head)
+    return bare, np.column_stack(columns), np.array(factors)/len(star.blocks)
+
+
+def apply_inverse(rhs, low, matrix, parts, xp):
+    """Block diagonal trial correction. Use the adjoint on the second half."""
+    t = rhs.shape[1]//2
+    out = rhs.copy()
+    src = rhs[low]
+    if matrix is None:
+        out[low, :t] = 0.
+        for first, a in parts():
+            stop = first+a.shape[1]
+            out[low, :t] += a@src[first:stop, :t]
+            out[low[first:stop], t:] = (a.T@src[:, t:].conj()).conj()
+    else:
+        out[low, :t] = matrix@src[:, :t]
+        out[low, t:] = (matrix.T@src[:, t:].conj()).conj()
+    return out
+
+
+def forms(x, yz, ayaz, floor, xp):
+    """Real part of x*(A^-1-I)x, with radius for any trial and Re A >= floor I."""
+    t = x.shape[1]
+    require(0 < floor <= 1 and yz.shape == ayaz.shape == (len(x), 2*t), 'Bad columns')
+    y, z = yz[:, :t], yz[:, t:]
+    residual = xp.hstack((x, x))-ayaz
+    r, s = residual[:, :t], residual[:, t:]
+    center = xp.sum(x.conj()*(y-x)+z.conj()*r+s.conj()*r/(2*floor), axis=0)
+    rn, sn = (xp.linalg.norm(a, axis=0) for a in (r, s))
+    stats = host(xp, xp.stack((center.real, rn*sn/(2*floor), rn, sn)))
+    require(np.isfinite(stats).all(), 'Nonfinite contraction or residual')
+    return stats, residual
+
+
+def solve(op, axis, x, factors, steps, goal, check, columns, xp):
+    star = op.model.stars[op.iq]
+    src = replace(star, blocks=[star.blocks[axis]])
+    source_hash = digest(src.blocks[0])
+    low = xp.asarray(op.low)
+    matrix = None if columns else w4.inverse(src, xp)
+
+    def update(rhs):
+        return apply_inverse(rhs, low, matrix, lambda: w4.inverse_panels(src, columns, xp), xp)
+
+    t = x.shape[1]
+    x = xp.asarray(x)
+    rhs = xp.zeros((len(x), 2*t), dtype=xp.complex128)
+    rhs[low] = xp.hstack((x[low], x[low]))
+    yz = update(rhs)
+    del rhs
+    base = host(xp, xp.sum(x[low].conj()*(yz[low, :t]-x[low]), axis=0)).real
+    mid, best = np.zeros(t), np.full(t, np.inf)
+    trace = []
+    for step in range(steps+1):
+        ayaz, floor = op.apply(yz, axis)
+        stats, residual = forms(x, yz, ayaz, floor, xp)
+        if not step:
+            # At step zero the trials vanish outside the original sphere.
+            # Restriction recovers the small-sphere operator on these columns.
+            small, _ = forms(x[low], yz[low], ayaz[low], floor, xp)
+            source_mid = float(factors@small[0])
+            source_half = float(factors@small[1])
+            norm = xp.linalg.norm(x[low], axis=0)
+            rel = xp.linalg.norm(residual[low], axis=0)/xp.maximum(xp.hstack((norm, norm)), 1.e-14)
+            error = float(rel.max())
+            require(error <= check, f'Small-sphere reconstruction error {error:.6g} exceeds {check:.6g}')
+        center, radius, rn, sn = stats
+        # Keep the best disk for each field separately. Avoid intersecting
+        # nearly coincident numerical intervals of sub-roundoff width.
+        improve = radius < best
+        mid[improve], best[improve] = center[improve], radius[improve]
+        trace.append(dict(step=step, floor=floor, center=center.tolist(), radius=radius.tolist(),
+                          primal_norm=rn.tolist(), adjoint_norm=sn.tolist()))
+        # Accumulate radii independently of their centers to avoid cancellation.
+        half = float(factors@best)
+        print(f'q={op.iq+1} direction={axis+1} step={step} '
+              f'change half-width={1000*(half+source_half):.6g} meV', flush=True)
+        if step == steps or half+source_half <= goal:
+            break
+        yz += update(residual)
+    require(source_hash == digest(src.blocks[0]), 'Small inverse changed during iteration')
+    return dict(direction=axis+1, inverse_sha256=source_hash, initial_relative_residual=error,
+                scale_eV=factors.tolist(), trace=trace, source_correction_eV=float(factors@base),
+                source_half_width_eV=source_half,
+                source_interval_correction_eV=[source_mid-source_half, source_mid+source_half],
+                best_half_width_eV=half, interval_correction_eV=[float(factors@mid)-half, float(factors@mid)+half])
+
+
+def run(root, mesh, cutoff, program, *, orbital=1, contrast=None, q=None, iterations=3,
+        goal_meV=.01, source_tolerance=1.e-5, batch=16, scratch=None, velocity=None,
+        dielectric_columns=0, xp=np):
+    tic = time.perf_counter()
+    model = Model(root, mesh, velocity)
+    require(model.source_cutoff <= cutoff <= model.maximum and 0 <= iterations
+            and 0 <= goal_meV < np.inf and 0 <= source_tolerance < np.inf
+            and batch > 0 and dielectric_columns >= 0, 'Invalid cutoff, iteration or memory parameters')
+    ids = list(range(len(model.stars))) if q is None else [q-1]
+    require(0 <= ids[0] < len(model.stars), 'Invalid one-based irreducible point')
+    target = goal_meV*.001/sum(len(model.stars[i].blocks) for i in ids)
+    shape, _ = w4.fft_layout(model.stars, model.mesh)
+    grid = tuple(int(a//b) for a, b in zip(shape, model.mesh))
+    command = Path(program).resolve(strict=True)
+    identity = digest(command)
+    print(f'Product grid {shape}, transition grid {grid}, {model.n} bands', flush=True)
+    rho, error = density(model, shape, orbital, contrast, xp)
+    clear(xp)
+    blocks = []
+    total = np.zeros(6)
+    source_half_meV = half_meV = 0.
+    for iq in ids:
+        star = model.stars[iq]
+        op = Response(model, iq, cutoff, grid, batch, command, scratch, xp)
+        bare, x, scales = fields(model, iq, op, rho, shape, contrast is None)
+        directions = []
+        total += bare
+        for axis in range(len(star.blocks)):
+            row = solve(op, axis, x, scales, iterations, target, source_tolerance, dielectric_columns, xp)
+            directions.append(row)
+            half_meV += 1000*row['best_half_width_eV']
+            source_half_meV += 1000*row['source_half_width_eV']
+            total[1:] += [row['source_correction_eV'], *row['source_interval_correction_eV'],
+                          *row['interval_correction_eV']]
+            clear(xp)
+        blocks.append(dict(q=iq+1, members=len(star.members), source_order=len(op.low),
+                           order=len(op.keep), bare_eV=bare, directions=directions))
+        del op, x
+    require(model.verify() == model.fingerprints and digest(command) == identity, 'Inputs changed during probe')
+    bare, old, old_lo, old_hi, lo, hi = map(float, total)
+    require(np.isfinite(total).all() and old_lo <= old_hi and lo <= hi, 'Invalid total')
+    change_half_meV = source_half_meV+half_meV
+    return dict(scope='Numerical residual estimate for the larger static band-cRPA dielectric at fixed spectrum',
+                complete=q is None, mesh=model.mesh.tolist(), grid=list(grid), backend=xp.__name__,
+                source_sha256=model.fingerprints, weights_sha256=identity,
+                probe_sha256=digest(Path(__file__)), action_sha256=digest(Path(__file__).with_name('static_response.py')),
+                bands=model.n, occupied=model.occ, source_Ry=model.source_cutoff, target_Ry=float(cutoff),
+                orbital=orbital, contrast=contrast, external_overlap_error=error, blocks=blocks,
+                bare_eV=bare, source_eV=old, source_interval_eV=[old_lo, old_hi], interval_eV=[lo, hi],
+                change_eV=[lo-old_hi, hi-old_lo], change_vs_saved_eV=[lo-old, hi-old],
+                source_half_width_meV=source_half_meV, half_width_meV=half_meV,
+                change_half_width_meV=change_half_meV, goal_meV=goal_meV,
+                goal_reached=bool(change_half_meV <= goal_meV), seconds=time.perf_counter()-tic)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('source', type=Path, help='Completed scan_bands.py directory, e.g. scan/b800')
+    parser.add_argument('output', type=Path, help='New JSON report')
+    parser.add_argument('--mesh', nargs=3, type=int, required=True)
+    parser.add_argument('--cutoff', required=True, type=float, help='Larger dielectric cutoff in Ry')
+    parser.add_argument('--orbital', type=int, default=1, help='One-based Wannier orbital')
+    parser.add_argument('--contrast', type=int, help='Subtract this orbital density and divide by sqrt(2)')
+    parser.add_argument('--q', type=int, help='One irreducible point only, numbered from one')
+    parser.add_argument('--iterations', type=int, default=3, help='Maximum updates after the initial probe')
+    parser.add_argument('--goal-mev', type=float, default=.01, help='Numerical half-width target for the change in meV')
+    parser.add_argument('--source-tolerance', type=float, default=1.e-5, help='Small inverse residual test')
+    parser.add_argument('--batch', type=int, default=16, help='Initial bands per FFT batch')
+    parser.add_argument('--dielectric-columns', type=int, default=0, help='Stream the small inverse in panels')
+    parser.add_argument('--weights', default='calc_chiqw_weights', help='Path or program name of the weight helper')
+    parser.add_argument('--velocity', type=Path, help='Relocated external table with the same prefix')
+    parser.add_argument('--scratch', type=Path, help='Temporary weight storage')
+    parser.add_argument('--numpy', action='store_true', help='Use the NumPy reference backend')
+    args = parser.parse_args()
+    require(not args.output.exists(), 'Choose a new report path')
+    program = shutil.which(args.weights)
+    require(program, 'Build calc_chiqw_weights and use --weights or put it on PATH')
+    if args.numpy:
+        xp = np
+    else:
+        import cupy as xp
+    doc = run(args.source, args.mesh, args.cutoff, program, orbital=args.orbital, contrast=args.contrast,
+              q=args.q, iterations=args.iterations, goal_meV=args.goal_mev, source_tolerance=args.source_tolerance,
+              batch=args.batch, scratch=args.scratch, velocity=args.velocity,
+              dielectric_columns=args.dielectric_columns, xp=xp)
+    text = json.dumps(doc, indent=2, allow_nan=False)
+    with args.output.open('x') as out:
+        out.write(text+'\n')
+    label = 'All stars' if doc['complete'] else 'Partial star contribution'
+    print(label, 'saved source', doc['source_eV'], 'eV, residual interval', doc['interval_eV'], 'eV')
+    print('Change between cutoffs', doc['change_eV'], 'eV')
+    if not doc['goal_reached']:
+        print('Numerical width target missed. Report retained.', file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

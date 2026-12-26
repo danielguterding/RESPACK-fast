@@ -25,7 +25,7 @@
 >   | `upstream` | the unmodified release tarball (RESPACK-20240804.tar.gz) | – |
 >   | `zen-opt` | the CPU modifications | [README-zen-opt.md](https://github.com/danielguterding/RESPACK-fast/blob/zen-opt/README-zen-opt.md) |
 >   | `gpu` | `zen-opt` + a GPU path for `calc_chiqw` on NVIDIA (CUDA) and AMD (ROCm/HIP) GPUs | [README-gpu.md](https://github.com/danielguterding/RESPACK-fast/blob/gpu/README-gpu.md) |
->   | `gpu-screening` | Optional Γ-point ZGEMMs, FP64 response, checked CUDA inverse, static four-index interactions and convergence scans | [Screening](README-gpu-screening.md), [four-index tensors](README-w4-gpu.md), [band and Fermi scans](README-band-scan.md), [cutoff scans](README-reduce-eps.md) |
+>   | `gpu-screening` | Optional Γ-point ZGEMMs, FP64 response, checked CUDA inverse, static four-index interactions and convergence scans | [Screening](README-gpu-screening.md), [four-index tensors](README-w4-gpu.md), [band and Fermi scans](README-band-scan.md), [smaller cutoffs](README-reduce-eps.md), [larger cutoffs](README-probe-eps.md) |
 >
 > - **License:** RESPACK is distributed under GPLv3 (see `GPL/`), and so is this fork. The
 >   generalized-tetrahedron routines carry their own citation condition, or alternatively the MIT
