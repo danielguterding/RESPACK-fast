@@ -113,6 +113,72 @@ class TestW4(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(w4.chunks(io.BytesIO(broken), 2))
 
+    def test_streamed_complex_orbitals(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            c, a = write_case(root)
+            contents = sorted(root.iterdir())
+            for batch in (1, 2, 4):
+                for stream in (False, True):
+                    values = w4.run(root, [1]*3, selection='2,1', batch=batch, stream=stream,
+                                    scratch=root, triangular=not stream)
+                    self.assertTrue(values['triangular_products'])
+                    self.assertEqual(values['streamed_orbitals'], stream)
+                    self.assertLess(values['overlap_error'], 1.e-14)
+                    for name, kernel in [('W', a), ('V', np.eye(3))]:
+                        np.testing.assert_allclose(values[name], direct(c[::-1], kernel),
+                                                   rtol=0., atol=2.e-13)
+                    self.assertEqual(sorted(root.iterdir()), contents)
+
+    def test_all_ordered_products(self):
+        # Mixed even/odd extents with Nyquist entries and a one-sided request.
+        # Neither the orbital products nor the requested samples are real.
+        rng = np.random.default_rng(216)
+        shape = (5, 6, 8)
+        size = np.prod(shape)
+        n = 5
+        raw = rng.normal(size=(size, n)) + 1j*rng.normal(size=(size, n))
+        f = np.linalg.qr(raw)[0].T*np.sqrt(size)
+        order = np.array([4, 0, 10, 17, 24, 28, 121, 57, 198, 238])
+        scale = np.arange(1, len(order)+1)/10.
+        scale[1] = 0.
+        np.testing.assert_array_equal(w4.opposite(w4.opposite(order, shape), shape), order)
+        self.assertIn(24, w4.opposite(order, shape))
+        expected = np.empty((n*n, len(order)), dtype=w4.Z)
+        w4.charge_products(expected, f, shape, order, scale, 4, np)
+        for batch in (1, 3, 10):
+            actual = np.full_like(expected, np.nan)
+            w4.triangular_products(actual, f, shape, order, scale, batch, np)
+            np.testing.assert_allclose(actual, expected, rtol=0., atol=1.e-14)
+
+    def test_streamed_stars(self):
+        # Nonzero mesh indices, permuted G vectors and a reversed member.
+        rng = np.random.default_rng(815)
+        mesh = np.array([3, 1, 1])
+        shape = (21, 5, 6)
+        g = np.array([[-2, 0, 0], [-1, 1, 0], [0, 0, 0], [1, 0, -1]])
+        zeros = np.zeros(3, dtype=int)
+        members = [w4.Member(np.array([s, 0, 0]), np.diag([1, -1, 1]), -1 if s < 0 else 1,
+                             zeros, zeros) for s in (0, 1, -1)]
+        stars = [w4.Star(zeros, group, g, np.ones(4), np.arange(4), [])
+                 for group in (members[:1], members[1:])]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'dat.wan'
+            with path.open('wb') as out:
+                out.write(record(struct.pack('<i', 4)))
+                for _ in members:
+                    data = rng.normal(size=(4, 4))+1j*rng.normal(size=(4, 4))
+                    out.write(record(np.linalg.qr(data)[0].astype(w4.Z).tobytes()))
+            a, order = w4.orbitals(path, stars, mesh, shape, '4,1-2', np)
+            with tempfile.TemporaryFile(dir=tmp) as stream:
+                b, other = w4.orbitals(path, stars, mesh, shape, '4,1-2', np,
+                                       stream=stream, scratch=tmp)
+                self.assertIsInstance(b, np.memmap)
+                np.testing.assert_array_equal(order, other)
+                np.testing.assert_allclose(a, b, atol=1.e-14, rtol=0.)
+                np.testing.assert_allclose(b@b.conj().T/b.shape[1], np.eye(3), atol=1.e-14, rtol=0.)
+                del b
+
     def test_selection(self):
         np.testing.assert_array_equal(w4.select('3-4,1', 4), [2, 3, 0])
         for bad in ['0', '5', '3-2', '1-3,3']:

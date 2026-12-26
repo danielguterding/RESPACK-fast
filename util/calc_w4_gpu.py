@@ -8,6 +8,7 @@ All four orbital indices are explicit. The cRPA exclusion space in the
 input dielectric files is unchanged by selecting external orbitals.
 """
 import argparse
+from contextlib import ExitStack
 from dataclasses import dataclass
 from math import prod
 from pathlib import Path
@@ -237,32 +238,79 @@ def select(text, count):
     require(result and len(set(result)) == len(result), 'Repeated or empty set of orbitals')
     return np.array(result)
 
-def orbitals(path, stars, mesh, shape, selection, xp):
+def packets(f, stars, mesh, shape, nw, chosen):
+    """Stream the selected rows of each full-zone record in dat.wan order."""
+    for star in stars:
+        length = nw*len(star.g)
+        buf = np.empty(length, dtype=Z)
+        for member in star.members:
+            pos = 0
+            for data in chunks(f, length):
+                buf[pos:pos+len(data)] = data
+                pos += len(data)
+            positive = member.positive(star.g)
+            # Reversal negates the sorted list, without re-sorting it.
+            g = positive[sorted_rows(positive)] * member.reversal
+            order = indices(mesh*g + member.k, shape)
+            yield order, buf.reshape(nw, -1)[chosen]
+    require(not f.read(1), 'Extra dat.wan records')
+
+
+def store(output, value, xp):
+    if xp is np:
+        output[...] = value
+    else:
+        xp.ascontiguousarray(value).get(out=output)
+
+
+def space(scratch, needed):
+    require(shutil.disk_usage(scratch or tempfile.gettempdir()).free >= needed,
+            'Insufficient space, select a larger --scratch directory')
+
+
+def orbitals(path, stars, mesh, shape, selection, xp, *, stream=None, scratch=None):
     """The dat.wan records already include the full-zone Bloch phases."""
     size = prod(shape)
+    normalization = size/np.sqrt(prod(mesh))
     with path.open('rb') as f:
         require(marker(f) == 4, 'Expected 4-byte little-endian Fortran record markers')
         nw = marker(f)
         require(nw > 0 and marker(f) == 4, 'Invalid Wannier header')
         chosen = select(selection, nw)
-        result = xp.zeros((len(chosen), size), dtype=xp.complex128)
-        for star in stars:
-            length = nw*len(star.g)
-            buf = np.empty(length, dtype=Z)
-            for member in star.members:
-                pos = 0
-                for data in chunks(f, length):
-                    buf[pos:pos+len(data)] = data
-                    pos += len(data)
-                positive = member.positive(star.g)
-                # Reversal negates the sorted list, without re-sorting it.
-                g = positive[sorted_rows(positive)] * member.reversal
-                order = indices(mesh*g + member.k, shape)
-                result[:, xp.asarray(order)] = xp.asarray(buf.reshape(nw, -1)[chosen])
-        require(not f.read(1), 'Extra dat.wan records')
-    # One transform at a time limits peak storage on the GPU.
-    for j in range(len(chosen)):
-        result[j] = xp.fft.ifftn(result[j].reshape(shape)).reshape(-1) * (size/np.sqrt(prod(mesh)))
+        n = len(chosen)
+        rows = packets(f, stars, mesh, shape, nw, chosen)
+        if stream is None:
+            result = xp.zeros((n, size), dtype=xp.complex128)
+            for order, data in rows:
+                result[:, xp.asarray(order)] = xp.asarray(data)
+            for j in range(n):
+                result[j] = xp.fft.ifftn(result[j].reshape(shape)).reshape(-1) * normalization
+        else:
+            # Compact the reciprocal coefficients by orbital before scattering
+            # to avoid random writes across a large on-disk supercell grid.
+            count = sum(len(star.g)*len(star.members) for star in stars)
+            space(scratch, Z.itemsize*n*(size+n*count))
+            result = np.memmap(stream, dtype=Z, mode='w+', shape=(n, size))
+            with tempfile.TemporaryFile(dir=scratch) as tmp:
+                packed = np.memmap(tmp, dtype=Z, mode='w+', shape=(n, count))
+                positions = np.empty(count, dtype=np.int64)
+                p = 0
+                for order, data in rows:
+                    end = p+len(order)
+                    positions[p:end] = order
+                    packed[:, p:end] = data
+                    p = end
+                require(p == count, 'Incomplete compact wave functions')
+                idx = xp.asarray(positions)
+                for j in range(n):
+                    grid = xp.zeros(size, dtype=xp.complex128)
+                    grid[idx] = xp.asarray(packed[j])
+                    real = xp.fft.ifftn(grid.reshape(shape)).reshape(-1)
+                    del grid
+                    real *= normalization
+                    store(result[j], real, xp)
+                    del real
+                del packed
     return result, chosen + 1
 
 
@@ -314,6 +362,51 @@ def charge_products(rho, f, shape, order, scale, batch, xp):
             xp.ascontiguousarray(sample).get(out=rho[j:stop])
         del sample
     error = float(abs(gram.reshape(n, n) - np.eye(n)).max())
+    require(0 <= error < 1.e-6, f'Wannier overlap check failed, maximum error {error:.6g}')
+    return error
+
+
+def opposite(order, shape):
+    """Negate each FFT coordinate separately. A linear index can have carries."""
+    reverse = np.empty_like(order)
+    for start in range(0, len(order), 1 << 20):
+        part = slice(start, start+(1 << 20))
+        xyz = np.unravel_index(order[part], shape)
+        reverse[part] = np.ravel_multi_index(tuple(-a for a in xyz), shape, mode='wrap')
+    return reverse
+
+
+def triangular_products(rho, f, shape, order, scale, batch, xp):
+    """Compute one FFT for both (i,j) and (j,i), even for complex orbitals."""
+    n = len(f)
+    gram = np.empty((n, n), dtype=Z)
+    zero, = np.flatnonzero(scale == 0)
+    idx, rev = xp.asarray(order), xp.asarray(opposite(order, shape))
+    factor = xp.asarray(scale)
+    for i in range(n):
+        left = xp.asarray(f[i]).conj()
+        for start in range(i, n, batch):
+            stop = min(start+batch, n)
+            data = left*xp.asarray(f[start:stop])
+            fourier = xp.fft.fftn(data.reshape((-1,) + shape), axes=(1, 2, 3))
+            del data
+            values = fourier.reshape(stop-start, -1)
+            part = values[:, idx] / prod(shape)
+            gram[i, start:stop] = host(xp, part[:, zero])
+            part *= factor
+            store(rho[n*i+start:n*i+stop], part, xp)
+            del part
+            # FFT(conj(a))[k] = conj(FFT(a)[-k]). Sample the opposite
+            # position directly, even if it is absent from the requested set.
+            for j in range(max(start, i+1), stop):
+                gram[j, i] = gram[i, j].conjugate()
+                row = values[j-start, rev].conj() / prod(shape)
+                row *= factor
+                store(rho[n*j+i], row, xp)
+                del row
+            del values, fourier
+        del left
+    error = float(abs(gram-np.eye(n)).max())
     require(0 <= error < 1.e-6, f'Wannier overlap check failed, maximum error {error:.6g}')
     return error
 
@@ -376,30 +469,36 @@ def contract(stars, denominator, volume, rho, n, xp):
     return dict(V=v, W=w, bare_head_eV=bare_head, screened_head_eV=head)
 
 
-def run(root, mesh, *, grid=None, selection=None, batch=1, scratch=None, allow_alias=False, xp=np):
+def run(root, mesh, *, grid=None, selection=None, batch=1, scratch=None, allow_alias=False, xp=np,
+        stream=False, triangular=False):
     mesh = np.asarray(mesh, dtype=np.int64)
     require(mesh.shape == (3,) and np.all(mesh >= 1) and batch >= 1, 'Invalid mesh or batch')
     stars, denominator, volume = geometry(root, mesh)
     shape, safe = fft_layout(stars, mesh, grid, allow_alias)
     print(f'Supercell grid {shape}, sufficient no-alias test {safe}', flush=True)
     order, scale = layout(stars, mesh, shape)
-    f, chosen = orbitals(root/'dir-wan'/'dat.wan', stars, mesh, shape, selection, xp)
-    clear(xp)
-    n = len(chosen)
-    needed = n*n*len(order)*Z.itemsize
-    print(f'{n} orbitals, {needed/(1<<30):.2f} GiB density scratch', flush=True)
-    require(shutil.disk_usage(scratch or tempfile.gettempdir()).free >= needed,
-            'Insufficient space for density scratch, select a larger --scratch directory')
+    # Close the optional orbital file before allocating the dielectric inverse.
     with tempfile.TemporaryFile(dir=scratch) as tmp:
-        rho = np.memmap(tmp, dtype=Z, mode='w+', shape=(n*n, len(order)))
-        error = charge_products(rho, f, shape, order, scale, batch, xp)
-        print(f'Maximum overlap error {error:.6g}', flush=True)
-        del f, order, scale
-        clear(xp)
+        with ExitStack() as stack:
+            disk = stack.enter_context(tempfile.TemporaryFile(dir=scratch)) if stream else None
+            f, chosen = orbitals(root/'dir-wan'/'dat.wan', stars, mesh, shape, selection, xp,
+                                 stream=disk, scratch=scratch)
+            clear(xp)
+            n = len(chosen)
+            needed = n*n*len(order)*Z.itemsize
+            print(f'{n} orbitals, {needed/(1<<30):.2f} GiB density scratch', flush=True)
+            space(scratch, needed)
+            rho = np.memmap(tmp, dtype=Z, mode='w+', shape=(n*n, len(order)))
+            pairs = triangular_products if stream or triangular else charge_products
+            error = pairs(rho, f, shape, order, scale, batch, xp)
+            print(f'Maximum overlap error {error:.6g}', flush=True)
+            del f, order, scale
+            clear(xp)
         values = contract(stars, denominator, volume, rho, n, xp)
         del rho
     return dict(**values, orbitals=chosen, mesh=mesh, grid=np.array(shape)//mesh,
-                sufficient_fft_grid=safe, overlap_error=error, unit='eV')
+                sufficient_fft_grid=safe, overlap_error=error, unit='eV',
+                streamed_orbitals=stream, triangular_products=stream or triangular)
 
 
 def main():
@@ -412,6 +511,9 @@ def main():
     parser.add_argument('--orbitals', help='1-based indices or ranges, e.g. 1-4,9 (default all)')
     parser.add_argument('--scratch', type=Path, help='Directory for temporary density storage')
     parser.add_argument('--batch', type=int, default=1, help='Orbital pairs per FFT batch')
+    parser.add_argument('--triangular', action='store_true', help='Reuse the FFT of the conjugate product')
+    parser.add_argument('--stream-orbitals', action='store_true',
+                        help='Keep supercell orbitals on scratch, implies --triangular')
     parser.add_argument('--cpu', action='store_true', help='Use NumPy for small reference tests')
     args = parser.parse_args()
     require(not args.output.exists(), 'Choose a new output file')
@@ -419,7 +521,8 @@ def main():
     if not args.cpu:
         import cupy as xp
     values = run(args.run, args.mesh, grid=args.grid, selection=args.orbitals, batch=args.batch,
-                 scratch=args.scratch, allow_alias=args.allow_aliasing, xp=xp)
+                 scratch=args.scratch, allow_alias=args.allow_aliasing, xp=xp,
+                 stream=args.stream_orbitals, triangular=args.triangular)
     with args.output.open('xb') as f:
         np.savez(f, **values)
     print('W[0,0,0,0] in eV', values['W'][0, 0, 0, 0])

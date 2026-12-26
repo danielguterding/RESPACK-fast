@@ -67,6 +67,38 @@ contributions and the result of the product-grid test.
   grids require `--allow-aliasing` for controlled comparisons. Grids
   that alias individual wave functions are rejected in all modes.
 
+## Larger meshes
+
+For grids that exceed device memory when storing all orbitals, add
+`--stream-orbitals --batch 1` and choose a large local scratch directory.
+Only a few grids need to fit on the GPU at once, independently of the
+orbital count. The code first groups the reciprocal coefficients by
+orbital, then scatters and transforms each orbital into a memory-mapped
+file. The product step keeps one left orbital and transfers the right
+orbitals in batches. The dielectric contraction follows after the orbital
+file is closed. Budget roughly $16(nD+n^2P)$ bytes of scratch, including
+the density file. The operating system may cache these files in host
+memory. The principal GPU allocations are the active grids, FFT
+workspace, index and sampling tables and, in the final step, one
+dielectric block with its density panels. For example, 21 complex
+double orbitals on a $7^3$ mesh with an $84^3$ primitive grid require
+about 63.6 GiB together, or about 3.03 GiB per grid.
+
+Streaming implies `--triangular`, which is also available on its own
+with resident orbitals. This reduces the number of forward FFTs from
+$n^2$ to $n(n+1)/2$. For the product $a_{ij}=\overline{w_i}w_j$,
+
+$$
+ \widehat{a}_{ji}(k)=\overline{\widehat{a}_{ij}(-k)}.
+$$
+
+For each $i<j$, sample the same transform at both signs of the
+reciprocal index and conjugate the second sample. The sign reversal
+operates on each of the three grid coordinates modulo its own length.
+This works for complex orbitals, even Nyquist planes and nonsymmetric
+sets of requested samples. Both ordered densities are written in the
+usual order. The complete tensor remains available.
+
 ## Conventions and verification
 
 The supercell Fourier index for a Bloch coefficient is $mG+mq$
@@ -97,7 +129,8 @@ Run `python3 local-tools/test_w4_gpu.py` without any input data or
 GPU. The tests compare every tensor entry of a synthetic system with
 a direct reciprocal sum, and check translation phases, time reversal,
 reciprocal rewinds, subrecord handling, the grid guard and the
-orbital order.
+orbital order. They also compare both streamed and triangular products
+with direct ordered FFTs on complex data.
 
 Added 26 December 2026 on `gpu-screening` under GPLv3. The utility
 and its NumPy tests are in `util/calc_w4_gpu.py` and
