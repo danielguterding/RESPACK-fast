@@ -1,5 +1,7 @@
 # RESPACK 20240804 — `gpu` branch: GPU path for `calc_chiqw` (NVIDIA and AMD)
 
+> On `gpu-screening`, see [GPU screening](README-gpu-screening.md) for additional options and checks. The defaults below still apply.
+
 This branch is [`zen-opt`](README-zen-opt.md) plus a GPU path for the band-pair loop of `calc_chiqw`. One source,
 `src/chiqw/chi_gpu.cu`, builds for NVIDIA GPUs (CUDA, cuFFT, cuBLAS) and for AMD GPUs (ROCm/HIP, hipFFT, hipBLAS);
 `src/chiqw/gpu_api.h` maps the CUDA names one-to-one onto HIP. The kernels, the precision model and the switches
@@ -806,8 +808,7 @@ dominate at 5 Ry. The larger levers are:
 - **Fewer frequencies in the χ⁰ products:** a spectral (Hilbert-transform) representation. Each transition
   contributes to a few energy bins instead of all 70 frequencies, with real weights. This changes the method
   and would need validation against the original code.
-- **ε inversion on the GPU** (cuSOLVER/rocSOLVER). It runs on the CPU, in the background while the GPU computes the
-  next q; this only pays off if the CPU becomes the limit.
+- **ε inversion on AMD GPUs** (rocSOLVER). The [checked CUDA option](README-gpu-screening.md) uses cuSOLVER.
 - **Integrated GPUs:** the tetrahedron weights are the critical path; fewer, larger FFT launches for small grids
   (the FFT batch size, `RESPACK_GPU_FBATCH`, makes no difference for Si); the single-threaded start-up (about 7 s for
   SrVO₃, mostly reading the wave functions).

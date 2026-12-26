@@ -40,7 +40,9 @@ module m_chi_fast
   implicit none
   include 'fftw3.f03'
   private
-  public :: chi_fast_init, chi_fast_pairs
+  public :: chi_fast_init, chi_fast_pairs, chi_gpu_inverse
+  logical, protected, public, save :: gpu_inverse = .false.
+  logical, save :: gpu_head = .false.
 
   integer, save :: n1 = 0, n2 = 0, n3 = 0, ngrid = 0, ldg = 0
   type(c_ptr), save :: plan_bw = c_null_ptr, plan_fw = c_null_ptr
@@ -62,6 +64,22 @@ module m_chi_fast
     integer(c_int) function chi_gpu_available() bind(C, name='chi_gpu_available')
       import :: c_int
     end function chi_gpu_available
+    subroutine chi_gpu_modes(head, inverse) bind(C)
+      import :: c_int
+      integer(c_int), intent(out) :: head, inverse
+    end subroutine chi_gpu_modes
+    integer(c_int) function chi_gpu_head(ng, ni, nj, gv, prod) bind(C)
+      import :: c_int, c_double, c_double_complex
+      integer(c_int), value :: ng, ni, nj
+      real(c_double), intent(in) :: gv(ng, 3)
+      complex(c_double_complex), intent(out) :: prod(ni, nj, 3)
+    end function chi_gpu_head
+    integer(c_int) function chi_gpu_inverse(n, a, defect) bind(C)
+      import :: c_int, c_double, c_double_complex
+      integer(c_int), value :: n
+      complex(c_double_complex), intent(inout) :: a(n, n)
+      real(c_double), intent(out) :: defect
+    end function chi_gpu_inverse
     integer(c_int) function chi_gpu_overlap() bind(C, name='chi_gpu_overlap')
       import :: c_int
     end function chi_gpu_overlap
@@ -147,7 +165,7 @@ contains
     integer, intent(in) :: nx, ny, nz
     real(8), intent(in) :: mem_mb
     logical, intent(in) :: lverbose, lgemm_sp, lgpu, lfft_sp
-    integer(c_int) :: rc
+    integer(c_int) :: rc, head_mode, inv_mode
     complex(c_float_complex), pointer :: buf4(:)
     type(c_ptr) :: p
     complex(c_double_complex), pointer :: buf(:)
@@ -183,15 +201,20 @@ contains
     if (verbose) write(6,'(a,3i5,a,f10.1,a,l2,a,l2)') ' chi_fast: FFTW grid ', n1, n2, n3, ' ; memory budget (MB) ', &
          mem_budget_mb, ' ; single-precision GEMM:', gemm_sp, ' ; single-precision FFT:', fft_sp
     use_gpu = lgpu
+    gpu_head = .false.
+    gpu_inverse = .false.
     if (use_gpu) then
       if (chi_gpu_available() /= 1) then
         write(6,*) 'flg_gpu=1, but calc_chiqw was built without CUDA (cmake -DRESPACK_CUDA=ON)'; stop
       end if
       rc = chi_gpu_init(nx, ny, nz, 0, merge(1, 0, lverbose), merge(1, 0, lfft_sp))   ! 0: batch size automatic
       if (rc /= 0) then
-        write(6,*) 'chi_gpu_init failed, code ', rc; stop
+        write(6,*) 'chi_gpu_init failed, code ', rc; error stop
       end if
-      if (verbose) write(6,'(a)') ' chi_fast: GPU path (pair densities and chi0 on the GPU, single-precision GEMM blocks)'
+      call chi_gpu_modes(head_mode, inv_mode)
+      gpu_head = head_mode == 1
+      gpu_inverse = inv_mode == 1
+      if (verbose) write(6,'(a)') ' chi_fast: GPU path (pair densities and chi0 on the GPU)'
     end if
   end subroutine chi_fast_init
 
@@ -949,7 +972,9 @@ contains
     !------------------------------------------------------------------------------------------
     ! GPU phase A: wave-function rotation on the CPU, grid/FFT/pair-density work on the GPU
     subroutine phase_a_gpu()
+      use, intrinsic :: ieee_arithmetic
       complex(8), allocatable :: cJ(:, :), cI(:, :), pmapJ(:), pmapI(:)
+      complex(8), allocatable :: head_sum(:, :, :)
       complex(4), pointer, contiguous :: c4(:, :)
       logical :: sp_up
       integer(c_int), allocatable :: idxJ(:), idxI(:), pj0(:), pi0(:)
@@ -996,6 +1021,7 @@ contains
         allocate(cJ(1, 1), cI(1, 1))
       else
         allocate(cJ(NTG, ntj), cI(NTG, nti))
+        if (lq0 .and. gpu_head) allocate(head_sum(nti, ntj, 3))
       end if
       allocate(idxJ(NTG), idxI(NTG), pj0(np), pi0(np))
       allocate(pmapJ(NTG), pmapI(NTG), jmapJ(NTG), jmapI(NTG))
@@ -1080,7 +1106,40 @@ contains
         end if
         tAbnd = tAbnd + omp_get_wtime() - ta0
         if (lq0) then
-          ! k.p G=0 elements, exactly as in the CPU phase A
+          ! Replace only the kinetic G sum. Check first, middle and last
+          ! requested pairs before including the nonlocal term or dividing.
+          if (gpu_head) then
+            block
+              real(8), allocatable :: gv(:, :)
+              complex(8) :: direct(3)
+              real(8) :: err
+              integer :: k, ng, probe, slot
+              ng = NG0(ik)
+              if (ikq /= ik .or. ng /= NG0(ikq)) error stop 'chi_gpu_head: inconsistent Gamma map'
+              allocate(gv(ng, 3))
+              do k = 1, ng
+                gv(k, :) = dble(KG0(1, k, ik))*b1(:) + dble(KG0(2, k, ik))*b2(:) + dble(KG0(3, k, ik))*b3(:)
+              end do
+              rcg = chi_gpu_head(ng, nti, ntj, gv, head_sum)
+              call gpu_check(rcg, 'chi_gpu_head')
+              if (.not. all(ieee_is_finite(abs(head_sum)))) error stop 'chi_gpu_head: nonfinite G sum'
+              err = 0.d0
+              do probe = 1, 3
+                slot = 1 + (np - 1)*(probe - 1)/2
+                direct = zzero
+                do k = 1, ng
+                  direct = direct + gv(k, :)*conjg(cI(k, pil(slot)))*cJ(k, pjl(slot))
+                end do
+                if (.not. all(ieee_is_finite(abs(direct)))) error stop 'chi_gpu_head: nonfinite reference'
+                err = max(err, maxval(abs(direct - head_sum(pil(slot), pjl(slot), :))))
+              end do
+              if (err > 1.d-10) then
+                write(6,*) 'chi_gpu_head: k, max absolute sample error', ik, err
+                error stop 'chi_gpu_head: scalar comparison failed'
+              end if
+              if (verbose) write(6,'(a,i5,a,es12.4)') ' chi_gpu_head: k=', ik, ' sample error=', err
+            end block
+          end if
           !$omp parallel do schedule(dynamic,16)
           do lp = 1, np
             block
@@ -1089,11 +1148,15 @@ contains
               real(8) :: gv(3), del
               jb = tj(pjl(lp)); ib = ti(pil(lp))
               row = ik + NTK*(lp - 1)
-              sumv = zzero
-              do igg = 1, NG0(ik)
-                gv(:) = dble(KG0(1, igg, ik))*b1(:) + dble(KG0(2, igg, ik))*b2(:) + dble(KG0(3, igg, ik))*b3(:)
-                sumv(:) = sumv(:) + gv(:)*conjg(cI(igg, pil(lp)))*cJ(igg, pjl(lp))
-              end do
+              if (gpu_head) then
+                sumv = head_sum(pil(lp), pjl(lp), :)
+              else
+                sumv = zzero
+                do igg = 1, NG0(ik)
+                  gv(:) = dble(KG0(1, igg, ik))*b1(:) + dble(KG0(2, igg, ik))*b2(:) + dble(KG0(3, igg, ik))*b3(:)
+                  sumv(:) = sumv(:) + gv(:)*conjg(cI(igg, pil(lp)))*cJ(igg, pjl(lp))
+                end do
+              end if
               vm(:) = sumv(:)*zimag
               del = E_VIR(ib, numirr(ikq)) - E_OCC(jb, numirr(ik))
               if (abs(del) < delt) del = delt
@@ -1116,7 +1179,7 @@ contains
     end subroutine phase_a_gpu
 
     !------------------------------------------------------------------------------------------
-    ! GPU phase C: single-precision CGEMM blocks into the double-precision chi on the device
+    ! GPU phase C: accumulate products into the double-precision chi on the device
     subroutine phase_c_gpu(lpa, lpb)   ! pairs lpa .. lpb of the tile (rows NTK*(lpa-1)+1 .. NTK*lpb)
       integer, intent(in) :: lpa, lpb
       integer :: kc, ie, ix, r0, nrw
@@ -1142,7 +1205,7 @@ contains
       character(*), intent(in) :: where
       if (rc /= 0) then
         write(6,*) 'chi_fast: GPU error in ', where, ', code ', rc
-        stop
+        error stop
       end if
     end subroutine gpu_check
 

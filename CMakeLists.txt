@@ -36,7 +36,7 @@ option(RESPACK_NATIVE "Optimise for the build machine (-march=native / -xHost)" 
 set(RESPACK_ARCH "" CACHE STRING "Target CPU for -march/-mtune with GNU compilers (e.g. znver3); empty: compiler default")
 option(RESPACK_LTO "Link-time (interprocedural) optimisation" OFF)
 option(RESPACK_BUILD_XTAPP "Build the xTAPP converters (strconv, wfn2respack)" ON)
-option(RESPACK_CUDA "Build the CUDA path of calc_chiqw (flg_gpu=1; needs CUDA toolkit with cuBLAS/cuFFT)" OFF)
+option(RESPACK_CUDA "Build the CUDA path of calc_chiqw (flg_gpu=1; needs CUDA toolkit with cuBLAS/cuFFT/cuSOLVER)" OFF)
 option(RESPACK_HIP "Build the ROCm/HIP path of calc_chiqw for AMD GPUs (flg_gpu=1; needs ROCm with hipBLAS/hipFFT and CMake >= 3.21)" OFF)
 
 #-----------------------------------------------------------------------------------------------------
@@ -142,7 +142,7 @@ set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 add_subdirectory(src)
 add_subdirectory(util)
 
-install(FILES README.md README-zen-opt.md LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(FILES README.md README-zen-opt.md README-gpu.md README-gpu-screening.md LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
 
 message(STATUS "Fortran compiler: ${CMAKE_Fortran_COMPILER_ID} ${CMAKE_Fortran_COMPILER_VERSION}")
 message(STATUS "Fortran flags (${CMAKE_BUILD_TYPE}): ${CMAKE_Fortran_FLAGS} ${CMAKE_Fortran_FLAGS_RELEASE}")

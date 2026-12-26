@@ -98,10 +98,12 @@
 #define CUBLAS_STATUS_SUCCESS HIPBLAS_STATUS_SUCCESS
 #define CUBLAS_OP_N HIPBLAS_OP_N
 #define CUBLAS_OP_T HIPBLAS_OP_T
+#define CUBLAS_OP_C HIPBLAS_OP_C
 #define cublasCreate hipblasCreate
 #define cublasSetStream hipblasSetStream
 #define cublasCgemm hipblasCgemm
 #define cublasZgemv hipblasZgemv
+#define cublasZgemm hipblasZgemm
 #define cublasGemmEx hipblasGemmEx
 #define CUBLAS_COMPUTE_32F HIPBLAS_COMPUTE_32F
 #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT

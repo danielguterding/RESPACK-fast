@@ -21,6 +21,7 @@
 module m_eps_async
   use iso_c_binding
   use omp_lib
+  use m_chi_fast, only: gpu_inverse
   implicit none
   private
   public :: eps_post_q, eps_post_wait
@@ -112,7 +113,7 @@ contains
     end do
 
     t1 = omp_get_wtime()
-    !$omp parallel private(epsbuf)
+    !$omp parallel private(epsbuf) if(.not. gpu_inverse)
     allocate(epsbuf(NG, NG))
     !$omp do schedule(dynamic, 1)
     do ie = 1, nen

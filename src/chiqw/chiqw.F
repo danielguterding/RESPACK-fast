@@ -449,6 +449,13 @@
        call chi_fast_init(nwx2,nwy2,nwz2,fast_mem_mb,
      +                    myrank_glb.eq.MPI_io_rank,fast_gemm_sp==1,
      +                    flg_gpu==1,fast_fft_sp==1)
+! The CUDA context and buffers belong to the calling rank's thread.
+! Complete each solve before starting the next q on the same GPU.
+       if(gpu_inverse)then
+        if(flg_async_eps==1.and.myrank_glb.eq.MPI_io_rank)
+     +   write(6,*) 'GPU inversion disables flg_async_eps'
+        flg_async_eps=0
+       endif
       endif
 !--
 !20180302  
@@ -2256,6 +2263,7 @@
 ! LAPACK each; chiqwgm is used in place, eps goes to epsqwgm.
 !$OMP PARALLEL DO DEFAULT(SHARED) SCHEDULE(DYNAMIC,1) COLLAPSE(2)
 !$OMP&            PRIVATE(ix,ie,file_num_chi_ie,file_num_eps_ie)
+!$OMP&            IF(.NOT.gpu_inverse)
        do ix=1,3
         do ie=1,nen 
          file_num_chi_ie=0 
