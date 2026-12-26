@@ -62,6 +62,7 @@ typedef __half hf;
 static struct {
   int init, dev, verbose;
   int head, inverse, gemm_dp;     // optional Gamma products, checked dielectric solve and FP64 chi
+  int columns;                  // optional column panels for staging, CGEMM and CUDA inversion
   int nu, head_ng, head_nj, head_ni;
   double *gv; size_t gv_cap;
   zc *zwork; size_t zwork_cap;    // shared scratch for Gamma and double-precision chi products
@@ -103,7 +104,7 @@ static struct {
   zc *xv; size_t xv_cap;         // rows
   zc *tmp; size_t tmp_cap;       // NG
   cc *Bt; size_t Bt_cap;         // NG*kc
-  cc *T4; size_t T4_cap;         // NG*NG
+  cc *T4; size_t T4_cap;         // NG*panel_width(NG)
   // fused RDNA2 path (chi0_rdna2.h; default on gfx103x, RESPACK_GPU_GEMM=blas: hipBLAS instead): chi products and
   // the q=0 matrix-vector products without BLAS
   int fused;
@@ -1272,7 +1273,8 @@ extern "C" int chi_gpu_gemm(const zc *Wh, const zc *Vh, int kc, int ldw, int row
     if (ensure(&g.A4, &g.A4_cap, nA)) return -1;
     if (ensure(&g.W4, &g.W4_cap, nW)) return -1;
     if (ensure(&g.Bt, &g.Bt_cap, (size_t)NG * kc)) return -1;
-    if (ensure(&g.T4, &g.T4_cap, (size_t)NG * NG)) return -1;
+    const int panel = panel_width(NG);
+    if (ensure(&g.T4, &g.T4_cap, (size_t)NG * panel)) return -1;
     k_d2f<<<grid1(nA), 256, 0, g.st>>>(nA, At, g.A4);
     k_d2f<<<grid1(nW), 256, 0, g.st>>>(nW, g.W, g.W4);
     CK(cudaGetLastError());
@@ -1284,9 +1286,16 @@ extern "C" int chi_gpu_gemm(const zc *Wh, const zc *Vh, int kc, int ldw, int row
         int nr = rows - r0 < kc ? rows - r0 : kc;
         size_t nb = (size_t)NG * nr;
         k_bt<<<grid1(nb), 256, 0, g.st>>>(nb, NG, g.A4, W4col, r0, g.Bt);
-        CB(cublasCgemm(g.blas, CUBLAS_OP_N, CUBLAS_OP_T, NG, NG, nr, &one, g.Bt, NG,
-                       g.A4 + (size_t)NG * r0, NG, &zero, g.T4, NG));
-        k_addf2d<<<grid1((size_t)NG * NG), 256, 0, g.st>>>((size_t)NG * NG, g.T4, chie);
+        // A4 is NG by rows. Selecting rows of A4 yields a column
+        // panel after transposition. Its original stride remains NG.
+        for (int first = 0; first < NG; ) {
+          const int width = NG - first < panel ? NG - first : panel;
+          const size_t count = (size_t)NG * width;
+          CB(cublasCgemm(g.blas, CUBLAS_OP_N, CUBLAS_OP_T, NG, width, nr, &one, g.Bt, NG,
+                         g.A4 + (size_t)NG * r0 + first, NG, &zero, g.T4, NG));
+          k_addf2d<<<grid1(count), 256, 0, g.st>>>(count, g.T4, chie + (size_t)NG * first);
+          first += width;
+        }
       }
     }
   }
@@ -1339,18 +1348,23 @@ extern "C" int chi_gpu_q_end(zc *chi_host, zc *Y_host, zc *Z_host) {
   const int NG = g.NG, nen = g.nen;
   size_t ns = (size_t)NG * NG;
   SYNC();
-  if (ns > g.hbuf_cap) {
+  const size_t stage = (size_t)NG * panel_width(NG);
+  if (stage > g.hbuf_cap) {
     if (g.hbuf) CK(cudaFreeHost(g.hbuf));
-    CK(cudaMallocHost((void **)&g.hbuf, ns * sizeof(zc)));
-    g.hbuf_cap = ns;
+    CK(cudaMallocHost((void **)&g.hbuf, stage * sizeof(zc)));
+    g.hbuf_cap = stage;
   }
   for (int ie = 0; ie < nen; ie++) {
-    CK(cudaMemcpy(g.hbuf, g.chi + ns * ie, ns * sizeof(zc), cudaMemcpyDeviceToHost));
-    zc *h = chi_host + ns * ie;
-    if (g.lq0) {
-      memcpy(h, g.hbuf, ns * sizeof(zc));
-    } else {
-      for (size_t i = 0; i < ns; i++) h[i] = cuCadd(h[i], g.hbuf[i]);
+    for (size_t offset = 0; offset < ns; offset += stage) {
+      const size_t len = ns - offset < stage ? ns - offset : stage;
+      const size_t start = ns * ie + offset;
+      CK(cudaMemcpy(g.hbuf, g.chi + start, len * sizeof(zc), cudaMemcpyDeviceToHost));
+      zc *h = chi_host + start;
+      if (g.lq0) {
+        memcpy(h, g.hbuf, len * sizeof(zc));
+      } else {
+        for (size_t i = 0; i < len; i++) h[i] = cuCadd(h[i], g.hbuf[i]);
+      }
     }
   }
   if (g.lq0) {

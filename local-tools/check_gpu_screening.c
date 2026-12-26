@@ -25,7 +25,8 @@ extern int chi_gpu_inverse(int, z *, double *);
   exit(1);                                                                     \
 } } while (0)
 
-static double max_error;
+static double max_error, mixed_error;
+static int mixed;
 
 static void compare(z actual, z expected) {
   const double err = cabs(actual - expected);
@@ -85,7 +86,13 @@ static void test_products(int gamma) {
     for (int j = 0; j < n; ++j) {
       z ref = gamma ? 0 : 1. - I;
       for (int r = 0; r < rows; ++r) ref += conj(a[r][i]) * w[e][r] * a[r][j];
-      compare(chi[e][j][i], ref);
+      if (mixed) {
+        const double err = cabs(chi[e][j][i] - ref);
+        CHECK(isfinite(err) && err < 2.e-6 * (1. + cabs(ref)));
+        mixed_error = fmax(mixed_error, err);
+      } else {
+        compare(chi[e][j][i], ref);
+      }
     }
     if (gamma) for (int d = 0; d < 3; ++d) {
       z ry = 0, rz = 0;
@@ -118,14 +125,40 @@ static void test_solve(void) {
   CHECK(singular[0] == 1. && !singular[1] && !singular[2] && !singular[3]);
 }
 
+static void test_last_panel(void) {
+  /* Dense matrix, complex diagonal and nontrivial pivot sequence. With
+   * 2, 3 or 32 columns the final RHS panel is shorter than its stride. */
+  enum { m = 67 };
+  z a[m*m], x[m*m];
+  double defect, norm2 = 0.;
+  for (int j = 0; j < m; ++j) for (int i = 0; i < m; ++i) {
+    const int row = (i + 19) % m;
+    a[i + m*j] = (row == j ? 2. + .5*I : 0.)
+                 + ((row*j+5)%13 - 6. + ((row+4*j)%11 - 5.)*I)/800.;
+  }
+  memcpy(x, a, sizeof(x));
+  CHECK(!chi_gpu_inverse(m, x, &defect));
+  for (int j = 0; j < m; ++j) for (int i = 0; i < m; ++i) {
+    z value = 0.;
+    for (int k = 0; k < m; ++k) value += a[i + k*m] * x[k + m*j];
+    const double error = cabs(value - (i == j ? 1. : 0.));
+    norm2 += error * error;
+  }
+  CHECK(isfinite(defect) && defect < 1.e-11 && sqrt(norm2) < 1.e-11);
+  printf("check_gpu_screening: full residual GPU %.3e, CPU %.3e\n", defect, sqrt(norm2));
+}
+
 int main(void) {
   int head, inverse;
   CHECK(!chi_gpu_init(nx, 2, 2, 4, 1, 0));
   chi_gpu_modes(&head, &inverse);
-  CHECK(head && getenv("RESPACK_GPU_GEMM") && !strcmp(getenv("RESPACK_GPU_GEMM"), "fp64"));
+  const char *mode = getenv("RESPACK_GPU_GEMM");
+  mixed = mode && !strcmp(mode, "blas");
+  CHECK(head && mode && (mixed || !strcmp(mode, "fp64")));
   test_products(1);
   test_products(0);
-  if (inverse) test_solve();
+  if (inverse) { test_solve(); test_last_panel(); }
+  if (mixed) printf("check_gpu_screening: mixed chi max absolute error %.3e\n", mixed_error);
   printf("check_gpu_screening: PASS (max absolute error %.3e, inverse %s)\n",
          max_error, inverse ? "checked" : "off");
   return 0;

@@ -10,7 +10,27 @@ static int screening_flag(const char *name, int *out) {
   return -1;
 }
 
+static int read_columns() {
+  const char *s = getenv("RESPACK_GPU_COLUMNS");
+  g.columns = 0;
+  if (!s || !*s) return 0;
+  // Limit the requested panel width. Larger blocks also have a separate
+  // vector-length check for cuBLAS in the residual calculation.
+  for (; *s; ++s) {
+    if (*s < '0' || *s > '9' || (g.columns = 10 * g.columns + (*s - '0')) > 65536) {
+      fprintf(stderr, "chi_gpu: RESPACK_GPU_COLUMNS must be an integer from 0 to 65536\n");
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int panel_width(int n) {
+  return g.columns && g.columns < n ? g.columns : n;
+}
+
 static int init_screening() {
+  if (read_columns()) return -1;
   if (screening_flag("RESPACK_GPU_HEAD", &g.head) ||
       screening_flag("RESPACK_GPU_INVERSE", &g.inverse)) return -1;
 #ifdef RESPACK_HIP
@@ -22,8 +42,14 @@ static int init_screening() {
     fprintf(stderr, "chi_gpu: RESPACK_GPU_HEAD=1 requires BLAS. On supported RDNA2 cards set RESPACK_GPU_GEMM=blas or fp64\n");
     return -1;
   }
+#elif CUDART_VERSION < 12000
+  if (g.columns && g.inverse) {
+    fprintf(stderr, "chi_gpu: combining RESPACK_GPU_COLUMNS with the GPU inverse requires CUDA >= 12\n");
+    return -1;
+  }
 #endif
   if (g.verbose) {
+    if (g.columns) printf(" chi_gpu: RESPACK_GPU_COLUMNS=%d: column limit for response staging and GPU inverse\n", g.columns);
     if (g.head) printf(" chi_gpu: RESPACK_GPU_HEAD=1: q=0 k.p products with ZGEMM\n");
     if (g.gemm_dp) printf(" chi_gpu: RESPACK_GPU_GEMM=fp64: chi products with ZGEMM\n");
     if (g.inverse) printf(" chi_gpu: RESPACK_GPU_INVERSE=1: synchronous pivoted LU with inverse check\n");
@@ -102,7 +128,7 @@ static int gemm_dp(const zc *At, int rows, int kc) {
 
 #ifndef RESPACK_HIP
 // Defined in eps_gpu.cu. The caller must be on the rank's device.
-int eps_gpu_inverse(cublasHandle_t blas, cudaStream_t stream, int n, zc *a, double *defect);
+int eps_gpu_inverse(cublasHandle_t blas, cudaStream_t stream, int n, int columns, zc *a, double *defect);
 
 template<typename T>
 static int release_scratch(T **p, size_t *capacity) {
@@ -126,21 +152,25 @@ extern "C" int chi_gpu_inverse(int n, zc *a, double *defect) {
     return -1;
   }
   // q_end has returned chi to the host. A large inversion can need the
-  // memory occupied by the previous tile. Retain the caches if possible.
+  // memory occupied by the previous tile. In panel mode free that memory
+  // unconditionally before allocating solver workspace.
   SYNC();
   size_t free_bytes, total;
   CK(cudaMemGetInfo(&free_bytes, &total));
-  if (n > 46340) {
-    fprintf(stderr, "chi_gpu: n=%d exceeds the 32-bit BLAS residual length\n", n);
+  if (n > 46340 && !g.columns) {
+    fprintf(stderr, "chi_gpu: n=%d exceeds the 32-bit BLAS residual length; set RESPACK_GPU_COLUMNS on CUDA >= 12\n", n);
     return -1;
   }
-  if (free_bytes < 3 * (size_t)n * n * sizeof(zc) + ((size_t)512 << 20)) {
+  if (g.columns || free_bytes < 3 * (size_t)n * n * sizeof(zc) + ((size_t)512 << 20)) {
     if (g.chi) { CK(cudaFree(g.chi)); g.chi = NULL; }
     if (release_scratch(&g.At, &g.At_cap) || release_scratch(&g.A4, &g.A4_cap) ||
         release_scratch(&g.T4, &g.T4_cap) || release_scratch(&g.zwork, &g.zwork_cap) ||
         release_scratch(&g.u, &g.u_cap) || release_scratch(&g.u4, &g.u4_cap) ||
-        release_scratch(&g.wc, &g.wc_cap) || release_scratch(&g.coef, &g.coef_cap)) return -1;
+        release_scratch(&g.wc, &g.wc_cap) || release_scratch(&g.coef, &g.coef_cap) ||
+        release_scratch(&g.coef4, &g.coef4_cap) || release_scratch(&g.Bt, &g.Bt_cap) ||
+        release_scratch(&g.Xh, &g.Xh_cap) || release_scratch(&g.Yh, &g.Yh_cap) ||
+        release_scratch(&g.Tf, &g.Tf_cap)) return -1;
   }
-  return eps_gpu_inverse(g.blas, g.st, n, a, defect);
+  return eps_gpu_inverse(g.blas, g.st, n, g.columns, a, defect);
 #endif
 }

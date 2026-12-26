@@ -1,6 +1,6 @@
 # GPU screening in `calc_chiqw`
 
-The `gpu-screening` branch adds three independent options to the
+The `gpu-screening` branch adds independent options to the
 [GPU build](README-gpu.md). They default to off. Existing inputs, output
 records and the default CPU and GPU precision choices are unchanged.
 
@@ -22,6 +22,7 @@ integral](README-static-series.md) with a series remainder bound.
 | `RESPACK_GPU_HEAD=1` | Compute all three kinetic matrix elements at $q=0$ by complex double precision GEMMs. | CUDA or HIP with ZGEMM |
 | `RESPACK_GPU_GEMM=fp64` | Accumulate the weighted polarizability directly in complex double precision. | CUDA or HIP with ZGEMM |
 | `RESPACK_GPU_INVERSE=1` | Invert each dielectric block with pivoted complex double precision LU and check the full inverse defect. | CUDA with cuSOLVER |
+| `RESPACK_GPU_COLUMNS=1024` | [Limit temporary matrix widths](#column-panels-for-large-static-blocks) during mixed BLAS products, copy-back and CUDA inversion. | CUDA or HIP for staging, CUDA 12 or later for panel solves |
 
 ## Build and run
 
@@ -50,7 +51,7 @@ This example assumes the built executable is on `PATH`. It keeps the
 default mixed precision for the polarizability. For a precision check
 also set `RESPACK_GPU_GEMM=fp64` and use `fast_fft_sp=0` and
 `fast_wfn_sp=0` in `&param_chiqw`. The GEMM option alone leaves FFT
-and wave-function precision unchanged. Unset the three environment
+and wave-function precision unchanged. Unset the four environment
 variables to restore the parent branch behaviour. For HIP, leave
 `RESPACK_GPU_INVERSE` unset. The fused RDNA2 path avoids BLAS. The new
 head calculation requires a supported rocBLAS target and `blas` or
@@ -82,7 +83,7 @@ uses the existing subranges and leading dimensions for overlap with
 tetrahedron integration. The head and wings still use their original
 frequency-dependent weights.
 
-The inverse uses `Zgetrf` and `Zgetrs` with the identity as the right
+The full-width inverse uses `Zgetrf` and `Zgetrs` with the identity as the right
 hand side. It reconstructs $AX-I$ using a second upload of the original
 matrix $A$, and prints $\|AX-I\|_F$ for every block before returning
 the inverse $X$. A failed factorization, nonfinite norm or norm above
@@ -93,13 +94,68 @@ the physical model.
 In GPU inverse mode each rank finishes its solves before reusing the GPU
 for the next momentum. `flg_async_eps` is disabled and the OpenMP
 inversion loops execute serially on the thread that selected the GPU.
-Allow approximately $48 n^2$ bytes for three complex double precision
+In full-width mode allow approximately $48 n^2$ bytes for three complex double precision
 $n\times n$ buffers, plus solver workspace if larger, libraries and any
 resident pair buffers. The code releases large cached arrays under
 memory pressure. The BLAS norm uses a signed 32-bit length, which
 limits $n$ to 46340. Decrease `RESPACK_GPU_TILE_MB` if the pair stage
 needs more space. For many small blocks the existing asynchronous CPU
 inversion can be faster.
+
+## Column panels for large static blocks
+
+Set `RESPACK_GPU_COLUMNS=1024` to limit the width of three temporary
+arrays. Use a positive integer up to 65536. The value 0 or an unset
+variable keeps full-width operations. The option never truncates the
+reciprocal sphere or skips a column. For example, on CUDA 12 or later
+with the static input above, start with
+
+```bash
+export RESPACK_GPU_HEAD=1 RESPACK_GPU_INVERSE=1
+export RESPACK_GPU_COLUMNS=1024 RESPACK_GPU_TILE_MB=6000
+export RESPACK_GPU_GEMM=blas
+mpirun -np 2 --bind-to none calc_chiqw < input.in > log.chiqw
+```
+
+* For mixed precision BLAS products compute the result of the complex
+  single precision GEMM in column panels. The second operand is a view
+  into the original matrix with its original leading dimension. Each
+  panel is added to the same double precision susceptibility. The
+  `fp64` path already writes directly into it. This option leaves the
+  experimental FP16 and fused products unchanged.
+* Copy back the response through at most one panel of pinned host
+  memory per rank, for all precision choices. The zero-momentum
+  operation still replaces the destination and finite momenta add to
+  it. These first two features are available in CUDA and HIP builds.
+* In GPU inverse mode use the
+  [cuSOLVER](https://docs.nvidia.com/cuda/cusolver/index.html#cusolverdnxgetrf)
+  64-bit interface with `CUSOLVER_ALG_1` for its smaller LU workspace.
+  This combination requires a CUDA build with toolkit 12 or later.
+  Factor once. Solve for successive columns of the identity and stage
+  the resulting inverse in ordinary host memory. Upload the original
+  dielectric again in place of the factors. Check every column of
+  $AX-I$ and combine the panel norms by `hypot` to obtain the full
+  Frobenius norm. The input on the host is replaced only after the
+  same $10^{-8}$ test passes. The width is reduced if necessary so
+  the number of entries in one norm fits a signed 32-bit integer.
+
+For $n$ reciprocal vectors, $f$ frequencies and width $c\le n$, device
+storage for the susceptibility is still $16fn^2$ bytes. The single
+precision GEMM result uses $8nc$ bytes. The pinned host transfer buffer
+uses $16nc$ bytes. The inverse stage uses one device matrix of $16n^2$
+bytes, one $16nc$ panel and another allocation of the larger of $16nc$
+and the queried LU device workspace. It also needs a $16n^2$ host
+result plus any solver host workspace. The log prints the queried
+sizes in bytes. Pivots, library state, FFT plans, cached allocations
+and band tiles also use memory. The response and inversion happen
+at different times.
+
+For example, at $n=40479$ with 1024 columns, the three full inverse
+arrays would occupy 73.25 GiB. One matrix and two panels occupy
+25.65 GiB, before extra workspace. Check the actual free memory and
+the pair stage separately. Panels increase host transfers and may
+slow a calculation that already fits. Very large problems still need
+sufficient host memory and a compatible Fortran file reader.
 
 ## Checking a build without material data
 
@@ -109,12 +165,18 @@ frequencies and two disjoint row ranges. It checks all kinetic matrix
 elements against scalar sums. It checks the response and both wings
 against an independent cyclic cross-correlation in reciprocal space.
 On CUDA it also checks a general complex system requiring a row pivot
-and expects the singular-matrix test to report `Zgetrf` info 2.
+and a 67-column matrix with multiple pivots. A singular-matrix test
+expects `Zgetrf` or `Xgetrf` info 2.
 
 ```bash
 for prune in 0 1; do
     RESPACK_GPU_HEAD=1 RESPACK_GPU_GEMM=fp64 RESPACK_GPU_INVERSE=1 \
     RESPACK_GPU_PRUNE=$prune build/cuda/src/chiqw/check_gpu_screening
+done
+# CUDA 12 or later. Include a short final panel and the mixed product.
+for mode in fp64 blas; do
+    RESPACK_GPU_HEAD=1 RESPACK_GPU_GEMM=$mode RESPACK_GPU_INVERSE=1 \
+    RESPACK_GPU_COLUMNS=3 NVIDIA_TF32_OVERRIDE=0 build/cuda/src/chiqw/check_gpu_screening
 done
 ```
 
