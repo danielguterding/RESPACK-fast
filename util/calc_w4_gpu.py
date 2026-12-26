@@ -411,22 +411,86 @@ def triangular_products(rho, f, shape, order, scale, batch, xp):
     return error
 
 
+def inverse_panels(star, columns, xp):
+    """Read contiguous columns of a Fortran matrix, averaging Gamma in place."""
+    n = len(star.keep)
+    require(columns > 0 and n > 0 and len(star.blocks) in (1, 3), 'Invalid dielectric panel')
+    with ExitStack() as stack:
+        files = [stack.enter_context(path.open('rb')) for path in star.blocks]
+        streams = [chunks(f, n*n) for f in files]
+        tail = [np.empty(0, dtype=Z) for f in files]
+        for first in range(0, n, columns):
+            width = min(n-first, columns)
+            size = width*n
+            result = xp.zeros(size, dtype=xp.complex128)
+            for i, reader in enumerate(streams):
+                offset = 0
+                while offset < size:
+                    if not len(tail[i]):
+                        data = next(reader, None)
+                        require(data is not None, 'Incomplete dielectric panel')
+                        tail[i] = data
+                    take = min(len(tail[i]), size-offset)
+                    result[offset:offset+take] += xp.asarray(tail[i][:take])
+                    tail[i] = tail[i][take:]
+                    offset += take
+            if len(files) == 3:
+                result /= 3
+            yield first, result.reshape(width, n).T
+            del result
+        # Resume the last generator even for an exactly filled panel. This
+        # checks its trailing marker and any bytes beyond the first record.
+        for f, reader, rest in zip(files, streams, tail):
+            require(not len(rest) and next(reader, None) is None and not f.read(1),
+                    f'Extra dielectric record in {f.name}')
+
+
 def inverse(star, xp):
-    size = len(star.keep)
-    total = xp.zeros(size*size, dtype=xp.complex128)
-    for file in star.blocks:
-        offset = 0
-        with file.open('rb') as f:
-            for data in chunks(f, size*size):
-                total[offset:offset+len(data)] += xp.asarray(data)
-                offset += len(data)
-            require(not f.read(1), f'Extra dielectric record in {file}')
-    if len(star.blocks) > 1:
-        total /= len(star.blocks)
-    return total.reshape(size, size).T
+    (_, matrix), = inverse_panels(star, len(star.keep), xp)
+    return matrix
 
 
-def contract(stars, denominator, volume, rho, n, xp):
+def member_charge(star, member, denominator, rho, bare, xp):
+    b = xp.asarray(np.ascontiguousarray(rho))
+    bare += b @ b.conj().T
+    low = xp.ascontiguousarray(b[:, xp.asarray(star.keep)])
+    if (member.translation % denominator).any():
+        low *= xp.asarray(member.phase(star.g[star.keep], denominator))
+    return low
+
+
+def contract_panels(star, denominator, rho, bare, correction, columns, xp):
+    """Read each inverse file once, with all members of one star in memory."""
+    nr = len(bare)
+    ng = len(star.g)
+    n = len(star.keep)
+    fields = xp.empty((nr*len(star.members), n), dtype=xp.complex128)
+    for i, member in enumerate(star.members):
+        low = member_charge(star, member, denominator, rho[:, ng*i:ng*(i+1)], bare, xp)
+        fields[nr*i:nr*(i+1)] = low if member.reversal == 1 else low.conj()
+        del low
+    zero = None
+    if len(star.blocks) == 3:
+        zero, = np.flatnonzero(star.norm2[star.keep] == 0)
+    head = None
+    for first, a in inverse_panels(star, columns, xp):
+        end = first + a.shape[1]
+        if zero is not None and first <= zero < end:
+            head = float(a[zero, zero-first].real)
+        diag = xp.arange(end-first)
+        a[first+diag, diag] -= 1.
+        left = fields @ a
+        for i, member in enumerate(star.members):
+            rows = slice(nr*i, nr*(i+1))
+            delta = left[rows] @ fields[rows, first:end].conj().T
+            # For a reversed member D=L* and (D A D^H)^T = L A^T L^H.
+            correction += delta if member.reversal == 1 else delta.T
+            del delta
+        del left, a
+    return head
+
+
+def contract(stars, denominator, volume, rho, n, xp, *, dielectric_columns=0):
     """Apply the two-leg translation phase before the two matrix products."""
     nq = sum(len(s.members) for s in stars)
     pref = EV * 4*np.pi / (volume*nq)
@@ -436,25 +500,28 @@ def contract(stars, denominator, volume, rho, n, xp):
     correction = xp.zeros_like(bare)
     offset = 0
     for iq, star in enumerate(stars, 1):
-        a = inverse(star, xp)
-        if len(star.blocks) == 3:
-            zero, = np.flatnonzero(star.norm2[star.keep] == 0)
-            head = bare_head*float(a[zero, zero].real)
-        diag = xp.arange(len(a))
-        a[diag, diag] -= 1.
-        for member in star.members:
-            end = offset + len(star.g)
-            b = xp.asarray(np.ascontiguousarray(rho[:, offset:end]))
+        if dielectric_columns:
+            end = offset + len(star.g)*len(star.members)
+            h = contract_panels(star, denominator, rho[:, offset:end], bare, correction,
+                                dielectric_columns, xp)
+            if h is not None:
+                head = bare_head*h
             offset = end
-            bare += b @ b.conj().T
-            low = xp.ascontiguousarray(b[:, xp.asarray(star.keep)])
-            del b
-            if (member.translation % denominator).any():
-                low *= xp.asarray(member.phase(star.g[star.keep], denominator))
-            kernel = a if member.reversal == 1 else a.T
-            correction += (low @ kernel) @ low.conj().T
-            del low, kernel
-        del a
+        else:
+            a = inverse(star, xp)
+            if len(star.blocks) == 3:
+                zero, = np.flatnonzero(star.norm2[star.keep] == 0)
+                head = bare_head*float(a[zero, zero].real)
+            diag = xp.arange(len(a))
+            a[diag, diag] -= 1.
+            for member in star.members:
+                end = offset + len(star.g)
+                low = member_charge(star, member, denominator, rho[:, offset:end], bare, xp)
+                offset = end
+                kernel = a if member.reversal == 1 else a.T
+                correction += (low @ kernel) @ low.conj().T
+                del low, kernel
+            del a
         print(f'Processed dielectric star {iq} of {len(stars)}', flush=True)
     require(offset == rho.shape[1] and head is not None, 'Incomplete density sum')
 
@@ -470,9 +537,11 @@ def contract(stars, denominator, volume, rho, n, xp):
 
 
 def run(root, mesh, *, grid=None, selection=None, batch=1, scratch=None, allow_alias=False, xp=np,
-        stream=False, triangular=False):
+        stream=False, triangular=False, dielectric_columns=0):
     mesh = np.asarray(mesh, dtype=np.int64)
     require(mesh.shape == (3,) and np.all(mesh >= 1) and batch >= 1, 'Invalid mesh or batch')
+    require(isinstance(dielectric_columns, int) and dielectric_columns >= 0,
+            'Dielectric panel width must be a nonnegative integer')
     stars, denominator, volume = geometry(root, mesh)
     shape, safe = fft_layout(stars, mesh, grid, allow_alias)
     print(f'Supercell grid {shape}, sufficient no-alias test {safe}', flush=True)
@@ -494,11 +563,13 @@ def run(root, mesh, *, grid=None, selection=None, batch=1, scratch=None, allow_a
             print(f'Maximum overlap error {error:.6g}', flush=True)
             del f, order, scale
             clear(xp)
-        values = contract(stars, denominator, volume, rho, n, xp)
+        values = contract(stars, denominator, volume, rho, n, xp,
+                          dielectric_columns=dielectric_columns)
         del rho
     return dict(**values, orbitals=chosen, mesh=mesh, grid=np.array(shape)//mesh,
                 sufficient_fft_grid=safe, overlap_error=error, unit='eV',
-                streamed_orbitals=stream, triangular_products=stream or triangular)
+                streamed_orbitals=stream, triangular_products=stream or triangular,
+                dielectric_columns=dielectric_columns)
 
 
 def main():
@@ -514,6 +585,8 @@ def main():
     parser.add_argument('--triangular', action='store_true', help='Reuse the FFT of the conjugate product')
     parser.add_argument('--stream-orbitals', action='store_true',
                         help='Keep supercell orbitals on scratch, implies --triangular')
+    parser.add_argument('--dielectric-columns', type=int, default=0,
+                        help='Read one panel of this many inverse columns at a time (0 keeps full matrices)')
     parser.add_argument('--cpu', action='store_true', help='Use NumPy for small reference tests')
     args = parser.parse_args()
     require(not args.output.exists(), 'Choose a new output file')
@@ -522,7 +595,8 @@ def main():
         import cupy as xp
     values = run(args.run, args.mesh, grid=args.grid, selection=args.orbitals, batch=args.batch,
                  scratch=args.scratch, allow_alias=args.allow_aliasing, xp=xp,
-                 stream=args.stream_orbitals, triangular=args.triangular)
+                 stream=args.stream_orbitals, triangular=args.triangular,
+                 dielectric_columns=args.dielectric_columns)
     with args.output.open('xb') as f:
         np.savez(f, **values)
     print('W[0,0,0,0] in eV', values['W'][0, 0, 0, 0])

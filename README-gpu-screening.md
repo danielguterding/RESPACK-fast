@@ -6,7 +6,9 @@ records and the default CPU and GPU precision choices are unchanged.
 
 For the static origin-cell interaction tensor, see the separate
 [GPU four-index utility](README-w4-gpu.md). It can use the dielectric
-files of either a CPU or a GPU calculation. For cutoff scans,
+files of either a CPU or a GPU calculation. To limit device memory
+use [streamed columns](README-w4-gpu.md#streaming-a-large-dielectric-matrix)
+in the tensor step. For cutoff scans,
 [reduce an existing static inverse](README-reduce-eps.md) to several
 smaller dielectric cutoffs with one GPU. For increasing band limits,
 [reuse the static band sum](README-band-scan.md) and compute just the

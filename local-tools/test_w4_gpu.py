@@ -179,6 +179,68 @@ class TestW4(unittest.TestCase):
                 np.testing.assert_allclose(b@b.conj().T/b.shape[1], np.eye(3), atol=1.e-14, rtol=0.)
                 del b
 
+    def test_partial_columns(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            c, a = write_case(root)
+            for width in (1, 2, 3, 10):
+                values = w4.run(root, [1]*3, selection='2,1', batch=2, stream=True,
+                                scratch=root, dielectric_columns=width)
+                self.assertEqual(values['dielectric_columns'], width)
+                np.testing.assert_allclose(values['W'], direct(c[::-1], a), atol=2.e-13, rtol=0.)
+            with self.assertRaises(ValueError):
+                w4.run(root, [1]*3, dielectric_columns=-1)
+
+    def test_split_panels(self):
+        # The three input records need not share continuation boundaries.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, a = write_case(root)
+            stars, _, _ = w4.geometry(root, np.ones(3, dtype=int))
+            star, = stars
+            for i, cut in enumerate((2, 49, 143)):
+                path = star.blocks[i]
+                payload = path.read_bytes()[4:-4]
+                stream = (struct.pack('<i', -cut) + payload[:cut]
+                          + struct.pack('<ii', cut, len(payload)-cut)
+                          + payload[cut:] + struct.pack('<i', cut-len(payload)))
+                path.write_bytes(stream)
+            for width in (1, 2, 3, 30):
+                panels = list(w4.inverse_panels(star, width, np))
+                self.assertEqual([start for start, _ in panels], list(range(0, 3, width)))
+                np.testing.assert_allclose(np.hstack([p for _, p in panels]), a,
+                                           atol=1.e-15, rtol=0.)
+            for bad in (stream+b'x', stream[:-1], stream[:-4]+struct.pack('<i', 1)):
+                path.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    list(w4.inverse_panels(star, 1, np))
+                with self.assertRaises(ValueError):
+                    w4.inverse(star, np)
+
+    def test_panel_contraction(self):
+        # Complex, nonsymmetric inverse. A reversed arm uses the transpose,
+        # not the adjoint. The nontrivial translation has denominator 3.
+        rng = np.random.default_rng(596)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            write_case(root)
+            stars, _, volume = w4.geometry(root, np.ones(3, dtype=int))
+            g = rng.integers(-4, 5, size=(11, 3))
+            keep = np.array([0, 1, 3, 4, 5, 6, 9])
+            q = np.array([1, 0, 0])
+            group = [w4.Member(q*s, np.diag([1, -1, 1]), s, -q, np.array([1, 1, 0]))
+                     for s in (1, -1)]
+            a = rng.normal(size=(7, 7))+1j*rng.normal(size=(7, 7))
+            file = root/'inverse'
+            file.write_bytes(record(a.astype(w4.Z).tobytes(order='F')))
+            stars.append(w4.Star(q, group, g, np.ones(11), keep, [file]))
+            rho = (rng.normal(size=(9, 25))+1j*rng.normal(size=(9, 25)))/10
+            ref = w4.contract(stars, 3, volume, rho, 3, np)
+            for width in (1, 2, 3, 4, 6, 7, 13):
+                value = w4.contract(stars, 3, volume, rho, 3, np, dielectric_columns=width)
+                for name in ('V', 'W', 'screened_head_eV'):
+                    np.testing.assert_allclose(value[name], ref[name], atol=2.e-13, rtol=0.)
+
     def test_selection(self):
         np.testing.assert_array_equal(w4.select('3-4,1', 4), [2, 3, 0])
         for bad in ['0', '5', '3-2', '1-3,3']:

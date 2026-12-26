@@ -54,7 +54,7 @@ contributions and the result of the product-grid test.
 * For $n$ selected functions, $D$ spatial supercell grid sites and a
   total of $P$ full-zone reciprocal indices, budget $16nD$ bytes for
   resident orbitals plus FFT workspace and $16n^2P$ bytes on scratch.
-  Each dielectric star needs one complex double precision matrix
+  By default a dielectric star needs one complex double precision matrix
   and the products for one member at a time. Temporary scratch is
   removed on normal exit. `--batch` sets the number of orbital pairs
   per forward FFT batch. The default is one.
@@ -99,6 +99,43 @@ This works for complex orbitals, even Nyquist planes and nonsymmetric
 sets of requested samples. Both ordered densities are written in the
 usual order. The complete tensor remains available.
 
+## Streaming a large dielectric matrix
+
+If a single dielectric matrix dominates memory, use
+`--dielectric-columns 1024`. This option is independent of
+`--stream-orbitals`. The two options can be combined.
+
+```bash
+python3 util/calc_w4_gpu.py /path/to/run local-panels.npz \
+    --mesh 3 3 3 --orbitals 1-21 --scratch /path/to/scratch \
+    --stream-orbitals --dielectric-columns 1024
+```
+
+A width of zero keeps the full matrix method. For a positive width,
+read all three Gamma records in step and average the corresponding
+columns. The record boundaries may differ between directions.
+Every input file is read once. If $A=\epsilon^{-1}-I$ and $D$
+contains the phase-corrected product densities, the contribution is
+
+$$
+ D A D^\dagger=\sum_C (D A_{:,C})D_{:,C}^\dagger .
+$$
+
+For a reversed member conjugate $D$ before this operation and
+transpose the result. This yields $D A^T D^\dagger$, including
+when $A$ has an absorptive part. The head is taken from the panel
+containing $G=0$ before subtracting the identity.
+
+With $p$ reciprocal vectors inside the dielectric sphere and $c$
+columns, the panel uses $16pc$ bytes in place of $16p^2$. The
+method keeps the screened density legs of **all** $s$ members of
+one star together, using $16sn^2p$ bytes with $n$ selected Wannier
+functions. It also needs the bare density of one member at a time,
+the panel products and the interaction tensors. For many selected
+orbitals the full matrix algorithm may use less memory. Check with
+a smaller case first. The archive records the requested width as
+`dielectric_columns`.
+
 ## Conventions and verification
 
 The supercell Fourier index for a Bloch coefficient is $mG+mq$
@@ -130,7 +167,8 @@ GPU. The tests compare every tensor entry of a synthetic system with
 a direct reciprocal sum, and check translation phases, time reversal,
 reciprocal rewinds, subrecord handling, the grid guard and the
 orbital order. They also compare both streamed and triangular products
-with direct ordered FFTs on complex data.
+with direct ordered FFTs on complex data and exercise incomplete panels,
+different continuation boundaries and reversed stars in the contraction.
 
 Added 26 December 2026 on `gpu-screening` under GPLv3. The utility
 and its NumPy tests are in `util/calc_w4_gpu.py` and
