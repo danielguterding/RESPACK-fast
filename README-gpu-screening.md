@@ -4,6 +4,10 @@ The `gpu-screening` branch adds three independent options to the
 [GPU build](README-gpu.md). They default to off. Existing inputs, output
 records and the default CPU and GPU precision choices are unchanged.
 
+For the static origin-cell interaction tensor, see the separate
+[GPU four-index utility](README-w4-gpu.md). It can use the dielectric
+files of either a CPU or a GPU calculation.
+
 | Setting | Operation | Requirements |
 |---|---|---|
 | `RESPACK_GPU_HEAD=1` | Compute all three kinetic matrix elements at $q=0$ by complex double precision GEMMs. | CUDA or HIP with ZGEMM |

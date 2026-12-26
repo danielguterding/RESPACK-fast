@@ -1,0 +1,104 @@
+# Static four-index interactions on a GPU
+
+`calc_w4_gpu.py` computes the **origin-cell** bare and screened tensors
+of a completed RESPACK calculation. It reads `dir-wfn`, `dir-wan` and
+`dir-eps` directly. It runs on one GPU with NumPy and CuPy, separately
+from `calc_chiqw`. It needs no Wannier90 files and no material-specific
+parameters in its source. Use `--cpu` for the same algorithm with NumPy
+on a small system.
+
+## Example
+
+From the checkout, run the following for a calculation on a full
+$3\times3\times3$ Gamma-centered mesh. Use the actual dimensions
+of your mesh and an existing scratch directory with sufficient space.
+
+```bash
+python3 util/calc_w4_gpu.py /path/to/run local.npz \
+    --mesh 3 3 3 --orbitals 1-4,9 --scratch /path/to/scratch
+```
+
+CMake also installs the executable script in `bin`. The optional
+`--orbitals` argument takes 1-based Wannier labels and preserves their
+order on **all four legs**. Omitting it selects all orbitals. This
+selection has no effect on the bands or polarization excluded by cRPA.
+The output path must be new.
+
+```python
+import numpy as np
+with np.load("local.npz", allow_pickle=False) as data:
+    print(data["orbitals"], data["unit"])
+    print("screened onsite", data["W"][0, 0, 0, 0])
+    print("bare direct", data["V"][0, 0, 1, 1])
+    print("screened exchange", data["W"][0, 1, 1, 0])
+    print("overlap error", data["overlap_error"])
+```
+
+`V[i,j,k,l]` and `W[i,j,k,l]` are complex arrays in eV with the
+index order used by `calc_w4`. The archive retains complex values.
+It also records the 1-based orbital labels, mesh, FFT grid, head
+contributions and the result of the product-grid test.
+
+## Scope and cost
+
+* Use a Gamma-centered, commensurate mesh and scalar Wannier functions
+  in RESPACK's full-zone order. Inputs are little-endian gfortran
+  sequential records with 4-byte markers and complex double precision
+  payloads. Continuation subrecords can split a complex value.
+* Provide the three Gamma directions and one dielectric record for
+  every other irreducible point, with one frequency at zero. The
+  dielectric sphere must fit within the wavefunction sphere. This
+  calculation covers $R=0$ only. The utility checks ordering, counts,
+  reciprocal stars, the overlap and record sizes. It cannot establish
+  whether files copied from separate runs describe the same basis.
+* For $n$ selected functions, $D$ spatial supercell grid sites and a
+  total of $P$ full-zone reciprocal indices, budget $16nD$ bytes for
+  resident orbitals plus FFT workspace and $16n^2P$ bytes on scratch.
+  Each dielectric star needs one complex double precision matrix
+  and the products for one member at a time. Temporary scratch is
+  removed on normal exit. `--batch` sets the number of orbital pairs
+  per forward FFT batch. The default is one.
+* The default primitive grid is chosen conservatively from the actual
+  reciprocal support. For each axis require more than three times
+  the maximum absolute supercell wave index in grid samples. This
+  prevents an index difference of two wave functions and a bare
+  Coulomb field from wrapping through a grid period. An explicit
+  `--grid NX NY NZ` gives primitive-cell dimensions. Smaller product
+  grids require `--allow-aliasing` for controlled comparisons. Grids
+  that alias individual wave functions are rejected in all modes.
+
+## Conventions and verification
+
+The supercell Fourier index for a Bloch coefficient is $mG+mq$
+componentwise for mesh $m$. Reversal negates the sorted positive
+reciprocal list. The code samples the Fourier transform of
+$\overline{w_i}w_j$ at $-(q+G)$, and checks its zero components
+against the identity before applying the Coulomb factors.
+
+For the bare interaction, accumulate the Gram matrix of the densities
+divided by $|q+G|$ over all retained plane waves. For each dielectric
+star, apply the correction $\epsilon^{-1}-I$ inside its shell.
+Averaging the three Gamma inverses and treating the head separately
+uses the convention of `calc_w4`. The normalization is $4\pi/(\Omega
+N_q)$ with the energy conversion in `src/calc_w4/config.h`.
+
+For symmetry operation $(R,p/\mathrm{nnp})$ the two density legs
+receive conjugate phases. The left phase is
+$\exp(-2\pi i G_{\rm pos}\cdot p/\mathrm{nnp})$ with $G_{\rm pos}$
+after rotation and reciprocal rewind, before sign reversal.
+A reversed star uses the transpose of the dielectric block.
+This follows `src/calc_int/calc_int_sub.F`. In the parent version
+of `src/calc_w4/calc_intW4_sub.F`, `make_eps` omits the divisor
+`nnp`. For nonsymmorphic structures that routine can disagree with
+the pair program and this utility. The legacy executable remains
+available unchanged.
+
+Run `python3 local-tools/test_w4_gpu.py` without any input data or
+GPU. The tests compare every tensor entry of a synthetic system with
+a direct reciprocal sum, and check translation phases, time reversal,
+reciprocal rewinds, subrecord handling, the grid guard and the
+orbital order.
+
+Added 26 December 2026 on `gpu-screening` under GPLv3. The utility
+and its NumPy tests are in `util/calc_w4_gpu.py` and
+`local-tools/test_w4_gpu.py`.

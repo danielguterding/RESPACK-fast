@@ -142,7 +142,7 @@ set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 add_subdirectory(src)
 add_subdirectory(util)
 
-install(FILES README.md README-zen-opt.md README-gpu.md README-gpu-screening.md LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(FILES README.md README-zen-opt.md README-gpu.md README-gpu-screening.md README-w4-gpu.md LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
 
 message(STATUS "Fortran compiler: ${CMAKE_Fortran_COMPILER_ID} ${CMAKE_Fortran_COMPILER_VERSION}")
 message(STATUS "Fortran flags (${CMAKE_BUILD_TYPE}): ${CMAKE_Fortran_FLAGS} ${CMAKE_Fortran_FLAGS_RELEASE}")
