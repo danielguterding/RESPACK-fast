@@ -189,6 +189,51 @@ working directories and compare all inverse dielectric blocks, including
 the three at Gamma. Keep the mesh, number of bands, exclusion space,
 frequency grid and dielectric cutoff fixed.
 
+## End-to-end test from a clean checkout
+
+[The integration test](local-tools/test_screening_chain.py) creates
+scalar complex wave functions on a $3^3$ mesh with one partially
+occupied band. It uses the same three orthonormal columns for the
+Wannier records and the cRPA exclusions. It generates an anisotropic
+test velocity, applies the static series, moves the Fermi energy by
+0.45 eV at eight bands, adds bands 9 and 10 and reduces the cutoff
+from 2.71 to 1.64 Ry. It compares all 16 dielectric matrices with a
+fresh calculation on the CPU at the final parameters. It then
+streams the orbitals and inverse panels to compute all 81 complex
+entries of both tensors in a permuted orbital order.
+
+A second implementation forms each product density by a direct
+sum of shifted reciprocal coefficients on a zero-padded grid, with
+no FFT or periodic wrap. It contracts against the direct CPU
+dielectric matrices, including all three Gamma directions and the
+reversed members of the 13 other stars. Every comparison must pass
+the absolute tolerance of $10^{-10}$ in the respective units.
+
+Use Python 3.10 or later with NumPy, and an MPI launcher suitable
+for the machine. Run from the checkout with a built `calc_chiqw`.
+The CPU test also works with a GPU-linked executable.
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+python3 local-tools/test_screening_chain.py build/cpu/src/chiqw/calc_chiqw \
+    --launcher "mpirun -np 2 --bind-to none"
+```
+
+For the full CUDA test use a CUDA 12 or later build, CuPy and one
+device per MPI rank. This exercises the FP64 response, kinetic
+matrix elements, inverse and residual in three-column panels, then
+the cutoff reduction and four-index calculation on one GPU.
+
+```bash
+python3 local-tools/test_screening_chain.py build/cuda/src/chiqw/calc_chiqw \
+    --launcher "mpirun -np 2 --bind-to none" --backend cuda --cupy
+```
+
+For HIP use `--backend hip` with the corresponding executable.
+This keeps the CPU inverse. Omit `--cupy` to run the final reduction
+and contraction with NumPy on either platform. No material files
+are needed. The test works in a temporary directory.
+
 ## Host memory and MPI counts
 
 The CPU, CUDA and HIP builds share these changes. They require no
