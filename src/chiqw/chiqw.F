@@ -1016,7 +1016,7 @@
       call band_sum_begin(comm_glb,myrank_glb,num_of_comm,
      + flg_calc_type,nen,flg_cRPA_band,Nk_irr,Nq_irr,N_CALC_BAND,
      + N_occ,N_docc,N_vir,WindowInside,Ns,Nb,flg_async_eps,
-     + flg_fast,FermiEnergy,band_min,band_max)
+     + flg_fast,FermiEnergy,band_min,band_max,E_AVE,delta_ex)
       call velocity_begin(comm_glb,myrank_glb,flg_fast,
      + flg_cRPA_band,N_CALC_BAND,N_occ,Nk_irr,numirr,trs)
       call chi_fast_series(comm_glb,myrank_glb,flg_fast,nen,delt)
@@ -1479,8 +1479,8 @@
          ij=ij+1
          i_for_pair(ij)=ib  
          j_for_pair(ij)=jb  
-         if(myrank.eq.0)then 
-          write(6,*)'ij=',ij,ib,jb 
+         if(myrank.eq.0.and..not.band_sum_enabled)then
+          write(6,*)'ij=',ij,ib,jb
          endif 
         enddo!ib 
        enddo!jb  
@@ -1773,7 +1773,7 @@
          ij=ij+1
          i_for_pair(ij)=ib  
          j_for_pair(ij)=jb  
-         write(6,*)'ij=',ij,ib,jb 
+         if(.not.band_sum_enabled)write(6,*)'ij=',ij,ib,jb
         endif 
        enddo 
        enddo 

@@ -3,6 +3,7 @@
 """Integration test for calc_chiqw and its optional static band checkpoints."""
 import argparse
 from itertools import product
+import json
 from pathlib import Path
 import os
 import shlex
@@ -128,6 +129,18 @@ def main():
         for source, folder in [(short, parent), (full, base/'next/b10')]:
             direct(source, source/'direct', program, launcher, template)
             compare(source/'direct', folder, 1.e-10)
+
+        if json.loads((parent/'band-sum.json').read_text())['excitation_window']['excluded_pairs']:
+            raise AssertionError('The default energy window should contain this spectrum')
+        # A narrow window can make a band extension look converged. The
+        # last two bands are entirely excluded from the synthetic response.
+        narrow = template.replace('&param_chiqw', '&param_chiqw\n Max_excitation_energy=20.0')
+        limited = base/'limited'
+        scan.run(full, narrow, program, launcher, limited, [8, 10])
+        window = json.loads((limited/'b10/band-sum.json').read_text())['excitation_window']
+        if window['excluded_final_bands'] < 2 or window['excluded_pairs'] < 8:
+            raise AssertionError('Missed truncation of the virtual spectrum')
+        compare(limited/'b8', limited/'b10', 1.e-10)
 
         # Shift the Fermi level at fixed band cutoff, then extend that sum.
         # The template can be taken from the previous run verbatim.

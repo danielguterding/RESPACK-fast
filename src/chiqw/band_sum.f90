@@ -14,15 +14,17 @@ module m_band_sum
 contains
   subroutine band_sum_begin(comm, rank, groups, mode, nf, crpa, npoints, ncalc, &
                             nband, nocc, skip, nvir, inside, offset, width, async_eps, &
-                            fast, fermi, bmin, bmax)
+                            fast, fermi, bmin, bmax, centers, delta_ex)
     use mpi, only: MPI_Bcast, MPI_INTEGER, MPI_SUCCESS, MPI_DOUBLE_PRECISION
     integer, intent(in) :: fast
-    real(real64), intent(in) :: fermi, bmin(:), bmax(:)
+    real(real64), intent(in) :: fermi, bmin(:), bmax(:), centers(:), delta_ex
     integer, intent(in) :: comm, rank, groups, mode, nf, crpa, npoints, ncalc, nband, nocc
     integer, intent(in) :: inside(:)
     integer, allocatable, intent(in) :: offset(:), width(:)
     integer, intent(inout) :: skip, nvir, async_eps
-    integer :: request(2), stat, u
+    integer :: request(2), stat, u, i, j, dropped, empty
+    integer(int64) :: discarded
+    real(real64) :: span, gap
     character(8) :: flag
 
     ! Only rank zero reads the request. All ranks must traverse the same bands.
@@ -63,6 +65,27 @@ contains
     if (any(offset < 0) .or. any(width < 0) .or. any(offset+width > last)) &
       error stop 'band_sum: projected bands exceed the cutoff'
     if (.not. ieee_is_finite(fermi)) error stop 'band_sum: nonfinite Fermi energy'
+    ! Count the entire response through last, including any inherited
+    ! prefix. Use the same midpoint energies and >= test as the pair loop.
+    if (rank == 0) then
+      if (.not. ieee_is_finite(delta_ex) .or. delta_ex <= 0 .or. &
+          .not. all(ieee_is_finite(centers(:last)))) error stop 'band_sum: invalid excitation window'
+      discarded = 0
+      empty = 0
+      span = 0
+      do i = skip+1,last
+        dropped = 0
+        do j = 1,nocc
+          gap = abs(centers(i)-centers(j))
+          span = max(gap,span)
+          if (gap >= delta_ex) dropped = dropped+1
+        end do
+        discarded = discarded+dropped
+        if (dropped == nocc) empty = empty+1
+      end do
+      write(*,'(a,4(1x,i0),2(1x,es26.17e3))') 'band_sum excitation window', &
+        last-skip,int(last-skip,int64)*nocc,discarded,empty,delta_ex,span
+    end if
     if (base > 0) then
       if (rank == 0) then
         open(newunit=u, file='parent-sum/fermi', status='old', action='read')

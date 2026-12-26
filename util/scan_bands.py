@@ -156,6 +156,33 @@ def blocks(folder, end):
     return rows
 
 
+def excitation_window(root, end, occ, fields):
+    """Independently count pairs outside Max_excitation_energy before exclusions."""
+    require(len(fields) == 6, 'Missing excitation window counts')
+    final, total, skipped, empty = map(int, fields[:4])
+    cutoff, span = map(float, fields[4:])
+    require(0 < cutoff < np.inf and 0 <= span < np.inf and end-occ <= final <= end
+            and final*occ == total, 'Invalid excitation window')
+    data = numbers(root/'dir-wfn/dat.eigenvalue')
+    energy = data[1:].reshape(-1, int(data[0]))[:, :end]
+    center = (energy.max(axis=0)+energy.min(axis=0))*.5
+    skipped_check = empty_check = 0
+    maximum = 0.
+    for i in range(end-final, end, 256):
+        delta = np.abs(center[i:i+256, None]-center[None, :occ])
+        maximum = max(maximum, float(delta.max()))
+        outside = delta >= cutoff
+        skipped_check += int(outside.sum())
+        empty_check += int(outside.all(axis=1).sum())
+    require(skipped == skipped_check and empty == empty_check and
+            abs(maximum-span) <= 1.e-13*max(1., span), 'Inconsistent excitation window counts')
+    if skipped:
+        print(f'Warning: Max_excitation_energy removes {skipped} of {total} candidate pairs '
+              f'and all transitions into {empty} of {final} final bands.', flush=True)
+    return dict(cutoff_Ha=cutoff, maximum_midpoint_gap_Ha=span, pairs=total,
+                excluded_pairs=skipped, final_bands=final, excluded_final_bands=empty)
+
+
 def threshold(folder):
     path = folder/'dir-sum/fermi'
     value = float(path.read_text())
@@ -207,7 +234,7 @@ def step(root, template, program, launcher, parent, folder, end, shift_ef=None):
     # Stream verbose production logs rather than loading the pair list into RAM.
     finished = False
     velocity = series = False
-    output = []
+    output, windows = [], []
     with log.open(errors='replace') as f:
         for line in f:
             if '#TOTAL TIME=' in line:
@@ -216,6 +243,8 @@ def step(root, template, program, launcher, parent, folder, end, shift_ef=None):
                 velocity = True
             if 'chi_fast: static tetrahedron series enabled' in line:
                 series = True
+            if 'band_sum excitation window' in line:
+                windows.append(line.split()[-6:])
             if 'band_sum occupied skip count base' in line:
                 output.append(list(map(int, line.split()[-4:])))
     require(finished and len(output) == 1, f'No verified band sum in {log}')
@@ -224,6 +253,8 @@ def step(root, template, program, launcher, parent, folder, end, shift_ef=None):
             'MPI launch changed the requested velocity or tetrahedron settings')
     occ, skip, count, old = output[0]
     require(old == base and skip+count == end and 0 < occ < end, 'Unexpected band range')
+    require(len(windows) == 1, 'Expected one excitation window record')
+    window = excitation_window(root, end, occ, windows[0])
     if reweight:
         require(0 <= skip < occ and threshold(folder) != threshold(parent),
                 'Expected a changed threshold and partial occupation')
@@ -240,6 +271,7 @@ def step(root, template, program, launcher, parent, folder, end, shift_ef=None):
         require((base, parent_hash) == previous(parent, root, original, program, end, reweight),
                 'Parent changed during the calculation')
     result = dict(base=base, end=end, occupied=occ, skip=skip, count=count,
+                  excitation_window=window,
                   parent=str(parent) if parent else None, parent_sha256=parent_hash,
                   fermi=threshold(folder), reweight=reweight,
                   velocity_file=os.environ.get('RESPACK_VELOCITY_FILE'),

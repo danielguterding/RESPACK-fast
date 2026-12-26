@@ -98,6 +98,33 @@ frequency. Its internal `RESPACK_BAND_SUM=1` switch is set by the
 driver. Use the driver for the input checks. Asynchronous inversion
 is disabled during a scan.
 
+## Avoiding an apparent plateau at high band counts
+
+Check the `excitation_window` section of each `band-sum.json`.
+The screening loop skips a candidate final and initial band pair
+when the absolute separation of their band midpoints is **at least**
+`Max_excitation_energy`. The midpoint is half the sum of the minimum
+and maximum over k. The input is in eV and defaults to 200 eV.
+The manifest reports both the limit and the largest candidate
+midpoint separation in Hartree.
+
+The Fortran code counts the excluded pairs before other cRPA
+restrictions, over the complete range through the requested cutoff.
+Python checks the counts directly against `dat.eigenvalue`, including
+the earlier bands of a resumed sum. The driver prints a warning for
+any exclusion. A nonzero `excluded_final_bands` means that the
+window removes all initial bands for at least one final band.
+For a full empty-band convergence study, start with a sufficiently
+wide window and check that `excluded_pairs` stays zero. To change
+the energy window, start a fresh sum. Individual pair indices are
+omitted in checkpoint mode to limit log size. Ordinary runs keep
+their existing output.
+
+In the small integration test, using 20 eV instead of the default
+excludes all transitions to bands 9 and 10. The results through
+8 and 10 then agree exactly on two CPU ranks, solely because the
+higher transitions were skipped.
+
 ## Changing the Fermi level
 
 For `flg_fast=1` at a fixed band limit, a second use of the checkpoint
