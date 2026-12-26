@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Integration test for calc_chiqw and its optional static band checkpoints."""
+import argparse
+from itertools import product
+from pathlib import Path
+import os
+import shlex
+import struct
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'util'))
+import calc_w4_gpu as w4
+import scan_bands as scan
+import reduce_eps_gpu as schur
+
+
+def record(f, data):
+    tag = struct.pack('<i', len(data))
+    f.write(tag + data + tag)
+
+
+def fixture(root, bands=10, gpu=False):
+    """Make an artificial 3 x 3 x 3 cut with a partially occupied fourth band."""
+    wave, wan = root/'dir-wfn', root/'dir-wan'
+    wave.mkdir(parents=True)
+    wan.mkdir()
+    points = [p for p in product((-1, 0, 1), repeat=3) if p >= tuple(-v for v in p)]
+    q = np.array(points)/3.
+    np.savetxt(wave/'dat.lattice', 2*np.pi*np.eye(3))
+    (wave/'dat.bandcalc').write_text('9.11\n0.0\n0.0\n')
+    (wave/'dat.symmetry').write_text('1\n1\n1 0 0 0 1 0 0 0 1\n0 0 0\n')
+    np.savetxt(wave/'dat.sample-k', q, header=str(len(q)), comments='')
+    g = np.array(list(product(range(-3, 4), repeat=3)))
+    counts, levels = [], []
+    with (wave/'dat.wfn').open('wb') as f, (wave/'dat.kg').open('w') as out:
+        record(f, struct.pack('<i', 1))
+        for index, k in enumerate(q):
+            rng = np.random.default_rng(index+1)
+            shell = g[np.sum((g+k)**2, axis=1) < 9.11]
+            out.write(str(len(shell))+'\n')
+            np.savetxt(out, shell, fmt='%d')
+            counts.append(len(shell))
+            # The first columns stay bitwise identical when more states are requested.
+            energy = .18*(np.arange(12)-3) + .05*rng.uniform(-1., 1., 12)
+            levels.extend(energy[:bands])
+            x = rng.normal(size=(len(shell), 12)) + 1j*rng.normal(size=(len(shell), 12))
+            if index == 0:
+                x = x + x[::-1].conj()
+            coef, _ = np.linalg.qr(x)
+            for column in coef.T[:bands]:
+                record(f, column.astype('<c16').tobytes())
+    np.savetxt(wave/'dat.nkm', counts, fmt='%d')
+    np.savetxt(wave/'dat.eigenvalue', levels, header=str(bands), comments='')
+    (wan/'dat.ns-nb').write_text('3 2\n'*27)
+    (wan/'dat.umat').write_text('1\n'+('(0.6,0.0)\n(0.8,0.0)\n'*27))
+    (root/'input.in').write_text('&param_chiqw\n flg_cRPA=1\n Ecut_for_eps=2.71\n'
+                                 ' Num_freq_grid=1\n flg_fast=1\n fast_mem_mb=32.0\n'
+                                 ' fast_gemm_sp=0\n fast_fft_sp=0\n fast_wfn_sp=0\n'
+                                 f' flg_gpu={int(gpu)}\n/\n')
+
+
+def compare(reference, split, limit):
+    largest = 0.
+    paths = sorted((reference/'dir-eps').glob('q*/dat.epsqw.60?'))
+    if len(paths) != 16:
+        raise AssertionError('Expected 13 ordinary and three Gamma blocks')
+
+    def matrix(path):
+        size = (path.stat().st_size-8)//16
+        with path.open('rb') as f:
+            values = np.concatenate(list(w4.chunks(f, size)))
+            if f.read(1):
+                raise AssertionError('Unexpected extra frequency')
+        return values
+
+    for ref in paths:
+        x = matrix(ref)
+        y = matrix(split/ref.relative_to(reference))
+        if x.shape != y.shape:
+            raise AssertionError('Incompatible block size')
+        largest = max(largest, float(abs(x-y).max()))
+    print(f'{split.name} vs direct, maximum over {len(paths)} blocks {largest:.6g}', flush=True)
+    if not 0 <= largest < limit:
+        raise AssertionError('Band sum does not reproduce the direct calculation')
+
+
+def direct(source, output, program, launcher, template):
+    output.mkdir()
+    for name in ('dir-wfn', 'dir-wan'):
+        (output/name).symlink_to((source/name).resolve(strict=True), target_is_directory=True)
+    with (output/'log').open('xb') as f:
+        subprocess.run([*launcher, str(program)], cwd=output, input=template.encode(),
+                       stdout=f, stderr=subprocess.STDOUT, check=True,
+                       env=dict(os.environ, RESPACK_BAND_SUM='0'))
+    if '#TOTAL TIME=' not in (output/'log').read_text() or (output/'dir-sum').exists():
+        raise AssertionError('Unexpected direct calculation')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('program', type=Path, help='Path to built calc_chiqw')
+    parser.add_argument('--launcher', default='', help='MPI command line')
+    parser.add_argument('--gpu', action='store_true', help='Use GPU screening with FP64 GEMMs')
+    parser.add_argument('--gpu-reduction', action='store_true', help='Use CuPy for cutoff reduction')
+    args = parser.parse_args()
+    program, launcher = args.program.resolve(strict=True), shlex.split(args.launcher)
+    if args.gpu:
+        os.environ.update(RESPACK_GPU_HEAD='1', RESPACK_GPU_GEMM='fp64')
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        short, full = base/'short', base/'full'
+        fixture(short, 8, args.gpu)
+        fixture(full, 10, args.gpu)
+        template = (short/'input.in').read_text()
+        # First use two cutoffs on one spectrum. Then add two new states
+        # at every k without changing any of the previous eigenpairs.
+        scan.run(short, template, program, launcher, base/'first', [6, 8])
+        parent = base/'first/b8'
+        scan.run(full, template, program, launcher, base/'next', [10], parent)
+        for source, folder in [(short, parent), (full, base/'next/b10')]:
+            direct(source, source/'direct', program, launcher, template)
+            compare(source/'direct', folder, 1.e-10)
+
+        # Rebuild a second pair of smaller spheres independently. Compare
+        # against all three Gamma files and every nonzero momentum.
+        xp = np
+        if args.gpu_reduction:
+            import cupy as xp
+        smaller = [1.64, .86]
+        cuts = base/'cuts'
+        schur.run(base/'next/b10', cuts, [3]*3, smaller, xp=xp)
+        cpu = template.replace('flg_gpu=1', 'flg_gpu=0')
+        for cut in smaller:
+            ref = base/f'ref{cut}'
+            direct(full, ref, program, launcher, cpu.replace('2.71', str(cut)))
+            compare(ref, cuts/f'e{cut}', 1.e-10)
+
+        def reject(message):
+            try:
+                scan.previous(parent, full, template, program, 10)
+            except ValueError as exc:
+                if message in str(exc):
+                    return
+            raise AssertionError('Did not reject '+message)
+
+        # A change in the last k point must be seen, even across a longer spectrum.
+        wave = full/'dir-wfn/dat.wfn'
+        original = wave.read_bytes()
+        modified = bytearray(original)
+        last = int(w4.numbers(full/'dir-wfn/dat.nkm', np.int64)[-1])
+        modified[-10*(8+16*last)+5] ^= 1
+        wave.write_bytes(modified)
+        reject('Common states')
+        wave.write_bytes(original)
+        response = parent/'dir-sum/q002.bin'
+        data = bytearray(response.read_bytes())
+        data[-1] ^= 1
+        response.write_bytes(data)
+        reject('Parent response')
+        print('Band scan tests passed')
+
+
+if __name__ == '__main__':
+    main()

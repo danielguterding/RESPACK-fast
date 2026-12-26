@@ -6,6 +6,7 @@
       use m_rdinput
       use m_chi_fast
       use m_eps_async
+      use m_band_sum
       include "config.h"
 !mpi global 
       comm_glb=MPI_COMM_WORLD
@@ -1006,7 +1007,10 @@
       endif 
       !--
       N_occ=N_docc+N_pocc
-      N_vir=N_uocc+N_pocc  
+      N_vir=N_uocc+N_pocc
+      call band_sum_begin(comm_glb,myrank_glb,num_of_comm,
+     + flg_calc_type,nen,flg_cRPA_band,Nk_irr,Nq_irr,N_CALC_BAND,
+     + N_occ,N_docc,N_vir,WindowInside,Ns,Nb,flg_async_eps)
       if(myrank_glb.eq.MPI_io_rank)then 
        write(6,*)'N_occ=',N_occ 
        write(6,*)'N_vir=',N_vir  
@@ -1376,7 +1380,9 @@
        write(6,*)'bandmin(eV)=',minval(band_min(1:N_CALC_BAND))*au 
       endif 
       allocate(em(nen));em(:)=0.0d0 
-      call gen_grid(nen,emax,em(1)) 
+      call gen_grid(nen,emax,em(1))
+      if(band_sum_enabled.and.abs(em(1))/=0.d0)
+     + error stop 'band_sum: require zero frequency'
       if(myrank_glb.eq.0)then!master  
        write(6,*) 
        write(6,*)'==============='
@@ -1718,6 +1724,8 @@
         write(6,*) 'qnum=',qnum
         write(6,'(a,2f9.2)')' fork: time (s) chi / reduce',
      +   tfk(1)-tfk(0),tfk(2)-tfk(1)
+        if(band_sum_enabled)call band_sum_collect(iq,
+     +   NG_for_eps,1,pchiqw(1,1,1))
         call eps_post_q(pchiqw,NTG,NG_for_eps,nen,LG0(1,1,iq),
      +   q1,q2,q3,b1,b2,b3,tpi,VOLUME,qnum,
      +   file_num_eps_base_start,file_num_eps_start,
@@ -2210,6 +2218,10 @@
 !output 
       call eps_post_wait()!fork: no CHDIR while m_eps_async writes
       if(myrank.eq.0)then 
+       if(band_sum_enabled)then
+        if(N_INTRA/=0)error stop 'band_sum: intraband term'
+        call band_sum_collect(iq,NG_for_eps,3,chiqwgm(1,1,1,1))
+       endif
        chiqwgm(:,:,:,:)=chiqwgm(:,:,:,:)/VOLUME 
 !--
 !wpl calc 20130308 
