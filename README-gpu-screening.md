@@ -6,7 +6,9 @@ records and the default CPU and GPU precision choices are unchanged.
 
 For the static origin-cell interaction tensor, see the separate
 [GPU four-index utility](README-w4-gpu.md). It can use the dielectric
-files of either a CPU or a GPU calculation.
+files of either a CPU or a GPU calculation. For cutoff scans,
+[reduce an existing static inverse](README-reduce-eps.md) to several
+smaller dielectric cutoffs with one GPU.
 
 | Setting | Operation | Requirements |
 |---|---|---|
