@@ -89,7 +89,11 @@ class Model:
         self.parameters = numbers(path/'dir-eps/dat.ttrhdrn')
         self.source_cutoff, = numbers(path/'dir-eps/dat.chi_cutoff')
         self.maximum = numbers(wave/'dat.bandcalc')[0]
-        self.series = manifest['signature']['settings'].get('RESPACK_STATIC_SERIES', '').rstrip() == '1'
+        rule = [manifest['signature']['settings'].get('RESPACK_STATIC_'+s, '').rstrip()
+                for s in ('SERIES', 'MOMENTS')]
+        require(all(v in ('', '0', '1') for v in rule) and (rule[1] != '1' or rule[0] == '1'),
+                'Invalid static integration rule')
+        self.series, self.moments = (v == '1' for v in rule)
         require(all(type(i) is int for i in [self.skip, self.occ, self.n]) and
                 0 <= self.skip <= self.occ < self.n and self.occ > 0 and self.excitation > 0
                 and self.parameters.shape == (3,) and self.parameters.min() > 0
@@ -168,7 +172,7 @@ class Model:
 
     def weights(self, program, target, gamma, scratch):
         """Integrate both static signs. Keep the two partially occupied energy tables distinct."""
-        header = np.array([1, *self.mesh, self.n, self.occ, self.skip, gamma, self.series], dtype='<i4')
+        header = np.array([1, *self.mesh, self.n, self.occ, self.skip, gamma, self.series+self.moments], dtype='<i4')
         nt = len(self.ids)
         size = nt*self.occ*(self.n-self.skip)
         space(scratch, 16*size+8*nt*(1+self.n)+256)

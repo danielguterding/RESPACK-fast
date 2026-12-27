@@ -125,7 +125,8 @@ def check_models(old, new):
             and a['signature']['files'] == b['signature']['files']
             and a['transition_grid'] == b['transition_grid'] and old.occ == new.occ
             and np.array_equal(old.mesh, new.mesh) and len(old.stars) == len(new.stars)
-            and old.skip == new.skip and old.series == new.series and old.mu == new.mu
+            and old.skip == new.skip and old.mu == new.mu
+            and old.series == new.series and old.moments == new.moments
             and old.excitation == new.excitation and old.source_cutoff == new.source_cutoff
             and np.array_equal(old.parameters, new.parameters)
             and np.array_equal(old.energy, new.energy[:, :old.n])

@@ -294,7 +294,7 @@ def step(root, template, program, launcher, parent, folder, end, shift_ef=None):
                        stdin=src, stdout=out, stderr=subprocess.STDOUT, check=True)
     # Stream verbose production logs rather than loading the pair list into RAM.
     finished = False
-    velocity = series = False
+    velocity = series = moments = False
     output, windows, records = [], [], []
     with log.open(errors='replace') as f:
         for line in f:
@@ -304,6 +304,8 @@ def step(root, template, program, launcher, parent, folder, end, shift_ef=None):
                 velocity = True
             if 'chi_fast: static tetrahedron series enabled' in line:
                 series = True
+            if 'chi_fast: static tetrahedron moments enabled' in line:
+                moments = True
             if 'transition_grid ' in line:
                 records.append(line.split('transition_grid ', 1)[1].strip())
             if 'band_sum excitation window' in line:
@@ -312,7 +314,8 @@ def step(root, template, program, launcher, parent, folder, end, shift_ef=None):
                 output.append(list(map(int, line.split()[-4:])))
     require(finished and len(output) == 1, f'No verified band sum in {log}')
     require(velocity == ('velocity_prefix_sha256' in before['settings']) and
-            series == (before['settings'].get('RESPACK_STATIC_SERIES', '').rstrip() == '1'),
+            series == (before['settings'].get('RESPACK_STATIC_SERIES', '').rstrip() == '1') and
+            moments == (before['settings'].get('RESPACK_STATIC_MOMENTS', '').rstrip() == '1'),
             'MPI launch changed the requested velocity or tetrahedron settings')
     occ, skip, count, old = output[0]
     require(old == base and skip+count == end and 0 < occ < end, 'Unexpected band range')

@@ -59,12 +59,126 @@ more than one million visits for a single clipped piece stops
 the calculation. The routine also rejects nonfinite inputs and
 clipped gaps below $-10^{-12}$ Hartree.
 
+## Two nodes for narrow gaps
+
+For an optional faster approximation to the static integral, set both
+
+```bash
+export RESPACK_STATIC_SERIES=1
+export RESPACK_STATIC_MOMENTS=1
+```
+
+Look for `static tetrahedron moments enabled`. Both options default
+to off. Set them at the start of a [band scan](README-band-scan.md).
+The scan checks the log as well as the environment. The companion
+weight generator takes the same rule from the scan when applying the
+response or updating the optical velocity. Reweighting the Fermi level
+uses the same rule on both sets of clipped pieces.
+
+On each piece let $d$ and $h$ denote the minimum and maximum gaps.
+The code uses two Gauss nodes per vertex when
+$d\ge\eta>0$, $64(h-d)\le d$, $d\ge10^{-70}$ and $h\le10^{70}$
+in Hartree. The last two tests protect the floating-point power
+sums. Other pieces go through the series. A pair with the initial
+band strictly below and the final band strictly above their
+respective thresholds can skip both identity cuts for either rule.
+
+### Formula and error
+
+Normalize the vertex integral by multiplying by 24. This is the
+expectation $w$ of $1/(X-i\eta)$ for the linear gap $X$ under a
+uniform simplex measure with **five** knots. Repeat the gap at
+the vertex under consideration. This follows by merging the two
+coordinates with the same knot, or from the monomial expansion above.
+With mean $\mu$, central knot sums $S_j=\sum_i(d_i-\mu)^j$ and
+central moments $m_j$ of $X$, the same expansion gives
+$$
+m_2=S_2/30,\qquad m_3=S_3/105,\qquad m_4=(S_2^2+2S_4)/560.
+$$
+For $m_2>0$ the two-node result is
+$$
+ c=\mu+m_3/m_2,\qquad
+ w_2=\left(\mu-i\eta-\frac{m_2}{c-i\eta}\right)^{-1}.
+$$
+At zero variance use the constant integrand. Divide by 24 to recover
+the vertex integral. The implementation uses centered differences
+before rounding the mean. It needs neither a root finder nor logarithms.
+
+To see the positivity and the error bound, compress multiplication
+by $X$ to the orthonormal pair $1,v=(X-\mu)/\sqrt{m_2}$. The diagonal
+of the compression is $(\mu,c)$ and the off-diagonal is $\sqrt{m_2}$.
+Its eigenvalues lie in $[d,h]$. Thus $w_2$ averages two resolvents
+with nonnegative weights. Let $B$ be the compression to the full
+orthogonal complement of the constant. Eliminating that complement
+in the exact resolvent replaces $1/(c-i\eta)$ in the formula by
+$\langle v,(B-i\eta)^{-1}v\rangle$. Expand this last resolvent
+around $c$ through first order. The linear term averages to zero.
+The quadratic remainder is bounded by $\|(B-c)v\|^2/d^3$. Hence
+$$
+ |w^{-1}-w_2^{-1}|\le
+ \frac{m_4-m_2^2-m_3^2/m_2}{d^3}
+ \le \frac{(h-d)^4}{490\,d^3}.
+$$
+For the numerator, project $Xv$ off both basis vectors and
+multiply its squared norm by $m_2$. For the last inequality, sort
+the five knots. Write $a,b,c',e$ for the four consecutive spacings
+and $R=a+b+c'+e$. Let $A,B',C$ be the power sums of orders 2, 3,
+4 of the five **centered knots multiplied by five**. Multiplying
+$m_2(R^4/490-m_4+m_2^2)+m_3^2$ by 82687500000 gives
+$$
+ 225000 A R^4-119 A^3-630 A C+480(B')^2.
+$$
+All 84 coefficients in the spacings are nonnegative. The
+[integer check](local-tools/test_static_moments.py) expands this
+identity over all $4^6$ ordered choices of spacings. The only zeros
+are $b^6$ and $(c')^6$. A two versus three split between the
+endpoints attains the moment bound.
+
+Both inverse real parts are at least $d$ by Cauchy–Schwarz. Therefore
+$$
+ |w-w_2|\le\epsilon\sqrt{\operatorname{Re}w\,\operatorname{Re}w_2},
+ \qquad \epsilon=\frac{1}{490}\left(\frac{h-d}{d}\right)^4
+ \le 1.217\times10^{-10}.
+$$
+This compares the quadrature with the exact integral in exact
+arithmetic. It excludes numerical roundoff and changes to other
+settings. There is no comparable guarantee here for nonzero
+frequencies or changes of basis.
+
+### Effect on a static dielectric inverse
+
+Suppose the unchanged part $D$ of the dielectric has Hermitian
+part at least $\alpha I$ with $\alpha>0$. Assume the changed
+contribution has the form $M=\sum_j w_j t_j t_j^\dagger$, with the
+positive normalization, clipping factors and orbital weights
+absorbed in $t_j$. In $\widetilde M$ change only the scalar weights.
+If the above estimate holds with a common $\epsilon$, then for any
+external field $x$,
+$$
+ |x^\dagger[(D+M)^{-1}-(D+\widetilde M)^{-1}]x|
+ \le\frac{\epsilon}{4\alpha}\|x\|^2.
+$$
+Indeed, put $z=(D+M)^{-\dagger}x$ and $y=(D+\widetilde M)^{-1}x$.
+Insert the difference of the weights between $z^\dagger$ and $y$
+and apply Cauchy–Schwarz. The result is bounded by $\epsilon$
+times the geometric mean of the real quadratic forms of $M$ on $z$
+and $\widetilde M$ on $y$. The first is at most
+$\|z\|\|x\|-\alpha\|z\|^2\le\|x\|^2/(4\alpha)$, and likewise for the
+second. There is no factor counting bands or pieces. Check the
+background and the signs for the calculation of interest. For
+example, the identity plus passive terms permits $\alpha=1$.
+This argument applies to two complete dielectric matrices. An
+individual signed difference used for a Fermi shift can have either sign.
+
 ## Checks
 
 With gfortran, NumPy and mpmath installed, run
 
 ```bash
 python3 local-tools/test_static_gap.py
+python3 local-tools/test_static_moments.py --benchmark
+RESPACK_STATIC_SERIES=1 RESPACK_STATIC_MOMENTS=1 python3 local-tools/test_chiqw_bands.py \
+    build/cpu/src/chiqw/calc_chiqw --launcher "mpirun -np 2 --bind-to none"
 RESPACK_STATIC_SERIES=1 python3 local-tools/test_chiqw_bands.py \
     build/cpu/src/chiqw/calc_chiqw --launcher "mpirun -np 2 --bind-to none"
 ```
@@ -73,8 +187,22 @@ The first test uses 105-digit Hermite divided differences of
 $z^3\log(z)/6$, whose fourth derivative is $1/z$. It covers repeated
 gaps, nearly equal gaps, zero gaps, subdivisions, normalization
 and both types of Fermi cut. The maximum relative difference in
-37 cases was below $9\times10^{-16}$ with gfortran 13. The second
-test checks the complete calculation including band extensions,
+37 cases was below $9\times10^{-16}$ with gfortran 13.
+
+The moments test checks 50 cases with 41 eligible for the short
+formula. It includes both sides of the spread threshold, both Fermi
+cuts, repeated grid points and an independent 90-digit moment
+formula. The maximum relative difference from that formula or the
+fallback integral was $8.4\times10^{-16}$ in a gfortran 13 test.
+The maximum difference from the exact integral scaled by the
+geometric mean of the real parts was $1.183\times10^{-10}$.
+The optional single-thread benchmark times 648,000 uncut
+tetrahedra. One median of five measurements was 0.079 s for
+the series and 0.040 s for the two-node option. This measures the
+host integration kernel only. A complete run also includes FFTs,
+matrix products, inversions and I/O.
+
+The last two commands check the complete calculation including band extensions,
 cutoff reductions and shifted Fermi levels. Use `--gpu` with
 the GPU executable to check the same path on a GPU.
 

@@ -255,7 +255,7 @@ def run(root, velocity, output, mesh, program, *, batch=16, field_batch=3, final
     np.savez(output/'velocity-change.npz', head=head, column=col, row=row, zero=op.zero)
     report = dict(compact=compact, source=str(root), velocity=str(velocity), bands=model.n, occupied=model.occ,
                   mesh=model.mesh.tolist(), backend=xp.__name__, transition_grid=grid,
-                  q=iq+1, ng=n, cutoff_Ry=float(model.source_cutoff), series=model.series,
+                  q=iq+1, ng=n, cutoff_Ry=float(model.source_cutoff), series=model.series, moments=model.moments,
                   dielectric_columns=dielectric_columns, batch=batch, field_batch=field_batch,
                   final_batch=final_batch, velocity_prefix_sha256=prefix, source_sha256=model.fingerprints,
                   helper_sha256=command_hash, log_sha256=log_hash, gamma_sum_sha256=block['sha256'],

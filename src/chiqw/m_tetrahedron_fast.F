@@ -638,11 +638,11 @@
 !    use calc. Both signs are summed before the vertex weights are added
 !    to xo. Work arrays are automatic (on the stack: -fstack-arrays).
       subroutine ttrhdrn_chi0_pm(dmna,dmnr,n1,n2,n3,imt1
-     $                          ,e1,e2,f1,f2,delt,ne,em,ca1,xo,static)
+     $                  ,e1,e2,f1,f2,delt,ne,em,ca1,xo,static,moments)
       use m_tetrahedron_soa, only: calc0_soa
       use m_static_gap, only: static_gap
-      logical, intent(in), optional :: static
-      logical :: series
+      logical, intent(in), optional :: static,moments
+      logical :: series,gauss
       complex(8) :: weights(4)
       real(8), intent(in) :: dmna,dmnr
       integer, intent(in) :: n1,n2,n3,imt1(nvtx,n1*n2*n3*ndiv)
@@ -661,8 +661,28 @@
       real(8) :: dwgt(4,4,nmax),dvol(nmax)
       series=.false.
       if(present(static))series=static
+      gauss=.false.
+      if(present(moments))gauss=moments
+      if(gauss.and..not.series)
+     $  error stop 'static moments require the static series'
       if(series.and.(ne.ne.1.or.em(1).ne.(0.d0,0.d0)))
      $  error stop 'static series requires zero frequency'
+! For a fully occupied initial band and an empty final band the two
+! cuts leave every tetrahedron unchanged. Keep the vertex order, even
+! when several of the four vertices refer to the same grid point.
+      if(series)then
+        if(all(dble(e1).lt.f1).and.all(dble(e2).gt.f2))then
+          do i1=1,n1*n2*n3*ndiv
+            ee1=dble(e1(imt1(:,i1)))
+            ee2=dble(e2(imt1(:,i1)))
+            call static_gap(ee2-ee1,delt,weights,gauss)
+            do i4=1,4
+              xo(1,imt1(i4,i1))=xo(1,imt1(i4,i1))-2.d0*weights(i4)
+            end do
+          end do
+          return
+        endif
+      endif
       emr=dble(em); emi=dimag(em)
       do i1=1,n1*n2*n3*ndiv
         dwgt(:,:,1)=0.d0; do i2=1,4; dwgt(i2,i2,1)=1.d0; end do
@@ -676,7 +696,7 @@
 ! At zero frequency the two signs give equal contributions.
 ! Keep both Fermi cuts and the original vertex map.
           if(series)then
-            call static_gap(-dble(ggk),delt,weights)
+            call static_gap(-dble(ggk),delt,weights,gauss)
             do i4=1,4; do i5=1,4
               xo(1,imt1(i5,i1))=xo(1,imt1(i5,i1))
      $         -2.d0*dvol(i3)*weights(i4)*dwgt(i5,i4,i3)

@@ -38,6 +38,9 @@ For a saved kinetic tensor, [project the change directly](README-velocity.md#com
 without storing any new inverse matrices.
 For nearly equal gaps there is an optional [static tetrahedron
 integral](README-static-series.md) with a series remainder bound.
+A [two-node option](README-static-series.md#two-nodes-for-narrow-gaps)
+reduces the host work for weakly dispersing transitions. Its error
+bound carries through the static inverse under a positivity condition.
 
 | Setting | Operation | Requirements |
 |---|---|---|

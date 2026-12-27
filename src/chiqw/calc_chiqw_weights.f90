@@ -12,7 +12,7 @@ program calc_chiqw_weights
   integer(int64) :: bytes
   integer(int32), allocatable :: pos(:), final(:), tet(:,:)
   logical, allocatable :: seen(:)
-  logical :: gamma, series
+  logical :: gamma, series, moments
   real(dp) :: b(3,3), delta, dmna, dmnr, mu, cutoff
   real(dp), allocatable :: energy(:,:), centers(:)
   complex(dp), allocatable :: left(:,:), right(:,:), result(:,:,:), value(:,:)
@@ -29,13 +29,16 @@ program calc_chiqw_weights
   occ = header(6)
   skip = header(7)
   if (header(1) /= 1 .or. minval(mesh) < 1 .or. maxval(mesh) > 65536 .or. &
-      minval(header(8:)) < 0 .or. maxval(header(8:)) > 1 .or. &
+      minval(header(8:)) < 0 .or. header(8) > 1 .or. header(9) > 2 .or. &
       skip < 0 .or. skip > occ .or. occ < 1 .or. occ >= n) error stop 'weights: bad header'
   if (product(int(mesh,int64)) > huge(nt)/24) error stop 'weights: tetrahedron array too large'
   nt = product(mesh)
   if (int(n,int64)*nt > huge(bytes)/16/occ) error stop 'weights: table too large'
   gamma = header(8) == 1
-  series = header(9) == 1
+  ! Rule 0 is the original tetrahedron method, 1 the static series,
+  ! and 2 uses the two-node rule on eligible pieces with series fallback.
+  series = header(9) >= 1
+  moments = header(9) == 2
   inquire(unit=src,size=bytes)
   if (bytes /= 36+8*(14+int(nt,int64)*(n+1_int64))) error stop 'weights: incorrect request size'
   allocate(pos(nt),final(nt),seen(nt),energy(nt,n),centers(n))
@@ -73,7 +76,7 @@ program calc_chiqw_weights
       value = 0
       if (.not. (gamma .and. i == j) .and. abs(centers(i)-centers(j)) < cutoff) then
         call ttrhdrn_chi0_pm(dmna,dmnr,mesh(1),mesh(2),mesh(3),tet,left(:,i),right(:,j), &
-                             mu,mu,delta,1,omega,work,value,series)
+                             mu,mu,delta,1,omega,work,value,series,moments)
       end if
       result(:,i,j) = value(1,pos)/real(nt,dp)
     end do

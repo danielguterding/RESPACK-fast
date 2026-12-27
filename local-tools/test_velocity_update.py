@@ -158,12 +158,12 @@ def exercise(root, program, helper, launcher, xp, rotate):
     if gpu:
         os.environ.update(RESPACK_GPU_HEAD='1', RESPACK_GPU_GEMM='fp64')
     src = root/'states'
-    fixture(src, gpu=gpu)
+    fixture(src, gpu=gpu, flat=rotate)
     wannier(src)
     template = (src/'input.in').read_text()
     if rotate:
         fractional(src)
-        os.environ.update(RESPACK_FFT_GRID='padded', RESPACK_STATIC_SERIES='1')
+        os.environ.update(RESPACK_FFT_GRID='padded', RESPACK_STATIC_SERIES='1', RESPACK_STATIC_MOMENTS='1')
         template = template.replace('&param_chiqw', '&param_chiqw\n Max_excitation_energy=32.0')
     scan.run(src, template, program, launcher, root/'kinetic', [8, 10])
     source = root/'kinetic/b10'
@@ -187,7 +187,7 @@ def exercise(root, program, helper, launcher, xp, rotate):
     report = run()
     if (folder/'band-sum.json').exists() or json.loads((folder/'velocity-update.json').read_text()) != report:
         raise AssertionError('Wrong completion marker')
-    assert report['series'] == rotate
+    assert report['series'] == report['moments'] == rotate
     for stats in report['directions']:
         name = folder/'dir-eps'/f"q{report['q']:03d}"/stats['file']
         assert stats['output_sha256'] == hashlib.sha256(name.read_bytes()).hexdigest()

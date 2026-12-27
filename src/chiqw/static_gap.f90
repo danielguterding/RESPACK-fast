@@ -10,13 +10,57 @@ module m_static_gap
   private
   public :: static_gap
 contains
-  subroutine static_gap(gap, eta, value)
+  ! A two-node Gauss rule for each repeated-vertex (five-knot) measure.
+  ! The caller has checked that the gaps are positive and narrowly spaced.
+  pure subroutine gauss_two(gap, eta, lo, value)
+    real(real64), intent(in) :: gap(4), eta, lo
+    complex(real64), intent(out) :: value(4)
+    real(real64) :: r(4), mid, s2, s3, m(4), a(4), b(4), c(4), t(4), x(4), y(4)
+    ! Center the four gaps before inserting the second copy of each
+    ! vertex. This avoids subtracting two nearly equal raw moments.
+    r = gap-lo
+    mid = 0.25_real64*sum(r)
+    r = r-mid
+    s2 = sum(r*r)
+    s3 = sum(r*r*r)
+    m = lo+(mid+0.2_real64*r)
+    if (s2 == 0) then
+      value = cmplx(lo, eta, real64)/((24*lo)*lo+24*eta*eta)
+      return
+    end if
+    ! Central power sums after insertion. The Jacobi matrix has diagonal
+    ! m, c and squared off-diagonal a/30. Take the 11 resolvent entry.
+    a = s2+0.8_real64*r*r
+    b = s3+r*(0.48_real64*r*r-0.6_real64*s2)
+    c = m+(2.0_real64/7)*b/a
+    t = a/(30*(c*c+eta*eta))
+    x = m-t*c
+    y = eta*(1+t)
+    value = cmplx(x, y, real64)/(24*(x*x+y*y))
+  end subroutine
+
+  subroutine static_gap(gap, eta, value, moments)
     real(real64), intent(in) :: gap(4), eta
     complex(real64), intent(out) :: value(4)
+    logical, intent(in), optional :: moments
     integer :: visits
+    real(real64) :: lo, hi
 
     if (.not. all(ieee_is_finite(gap)) .or. .not. ieee_is_finite(eta) .or. &
         minval(gap) < -1.e-12_real64 .or. eta <= tiny(eta)) error stop 'static_gap: invalid energies'
+    if (present(moments)) then
+      if (moments) then
+        lo = minval(gap)
+        hi = maxval(gap)
+        ! Keep powers, squares and divisions well scaled in binary64.
+        if (lo >= max(eta, 1.e-70_real64) .and. hi <= 1.e70_real64) then
+          if (64*(hi-lo) <= lo) then
+            call gauss_two(gap, eta, lo, value)
+            return
+          end if
+        end if
+      end if
+    end if
     visits = 0
     call integrate(gap, eta, 0, visits, value)
     if (.not. all(ieee_is_finite(abs(value)))) error stop 'static_gap: nonfinite integral'

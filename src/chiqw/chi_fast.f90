@@ -44,7 +44,7 @@ module m_chi_fast
   private
   public :: chi_fast_init, chi_fast_pairs, chi_gpu_inverse
   logical, protected, public, save :: gpu_inverse = .false.
-  logical, save :: gpu_head = .false., static_series = .false.
+  logical, save :: gpu_head = .false., static_series = .false., static_moments = .false.
   public :: chi_fast_series
 
   integer, save :: n1 = 0, n2 = 0, n3 = 0, ngrid = 0, ldg = 0
@@ -164,31 +164,44 @@ module m_chi_fast
 contains
 
   !---------------------------------------------------------------------------------------------
+  logical function static_switch(name)
+    character(*), intent(in) :: name
+    character(8) :: flag
+    integer :: stat
+    call get_environment_variable(name, flag, status=stat)
+    if (stat /= 0 .and. stat /= 1) error stop 'chi_fast: cannot read static integration setting'
+    select case (flag)
+    case ('1')
+      static_switch = .true.
+    case ('', '0')
+      static_switch = .false.
+    case default
+      write(*,'(3a)') ' chi_fast: ', name, ' must be 0 or 1'
+      error stop 'chi_fast: invalid static integration setting'
+    end select
+  end function
+
   subroutine chi_fast_series(comm, rank, fast, nf, eta)
     use mpi, only: MPI_Bcast, MPI_LOGICAL, MPI_SUCCESS
     integer, intent(in) :: comm, rank, fast, nf
     real(8), intent(in) :: eta
     integer :: stat
-    character(8) :: flag
-    static_series = .false.
+    logical :: rule(2)
     if (rank == 0) then
-      call get_environment_variable('RESPACK_STATIC_SERIES', flag, status=stat)
-      if (stat /= 0 .and. stat /= 1) error stop 'chi_fast: invalid RESPACK_STATIC_SERIES'
-      select case (flag)
-      case ('1')
-        static_series = .true.
-      case ('', '0')
-        continue
-      case default
-        error stop 'chi_fast: RESPACK_STATIC_SERIES must be 0 or 1'
-      end select
+      rule(1) = static_switch('RESPACK_STATIC_SERIES')
+      rule(2) = static_switch('RESPACK_STATIC_MOMENTS')
     end if
-    call MPI_Bcast(static_series, 1, MPI_LOGICAL, 0, comm, stat)
+    call MPI_Bcast(rule, 2, MPI_LOGICAL, 0, comm, stat)
     if (stat /= MPI_SUCCESS) error stop 'chi_fast: MPI_Bcast failed'
+    static_series = rule(1)
+    static_moments = rule(2)
+    if (static_moments .and. .not. static_series) &
+      error stop 'chi_fast: RESPACK_STATIC_MOMENTS requires RESPACK_STATIC_SERIES=1'
     if (static_series) then
       if (fast /= 1 .or. nf /= 1 .or. .not. (eta > 0.d0)) &
         error stop 'chi_fast: static series requires flg_fast=1, one frequency and positive broadening'
       if (rank == 0) write(*,'(a)') ' chi_fast: static tetrahedron series enabled'
+      if (rank == 0 .and. static_moments) write(*,'(a)') ' chi_fast: static tetrahedron moments enabled'
     end if
   end subroutine
 
@@ -1307,13 +1320,14 @@ contains
           ! both signs (dsgn=+1,-1) in one pass, vectorised log ratios (m_tetrahedron_fast)
           xow = zzero
           ca1 = zzero
-          call ttrhdrn_chi0_pm(dmna, dmnr, nkb1, nkb2, nkb3, imt1, e1, e2, Ef, Ef, delt, nen, em, ca1, xow, static_series)
+          call ttrhdrn_chi0_pm(dmna, dmnr, nkb1, nkb2, nkb3, imt1, e1, e2, &
+                                Ef, Ef, delt, nen, em, ca1, xow, static_series, static_moments)
           if (band_sum_shift) then
             ! Reuse the density products. Only the Fermi cuts differ.
             prior = zzero
             ca1 = zzero
             call ttrhdrn_chi0_pm(dmna, dmnr, nkb1, nkb2, nkb3, imt1, e1, e2, &
-                                  parent_fermi, parent_fermi, delt, nen, em, ca1, prior, static_series)
+                                  parent_fermi, parent_fermi, delt, nen, em, ca1, prior, static_series, static_moments)
             xow = xow - prior
           end if
           do ik = 1, NTK

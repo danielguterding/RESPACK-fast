@@ -26,7 +26,7 @@ def record(f, data):
     f.write(tag + data + tag)
 
 
-def fixture(root, bands=10, gpu=False, skew=False, wave_cutoff=9.11):
+def fixture(root, bands=10, gpu=False, skew=False, wave_cutoff=9.11, flat=False):
     """Make an artificial 3 x 3 x 3 cut with a partially occupied fourth band."""
     wave, wan = root/'dir-wfn', root/'dir-wan'
     wave.mkdir(parents=True)
@@ -51,6 +51,9 @@ def fixture(root, bands=10, gpu=False, skew=False, wave_cutoff=9.11):
             counts.append(len(shell))
             # The first columns stay bitwise identical when more states are requested.
             energy = .18*(np.arange(12)-3) + .05*rng.uniform(-1., 1., 12)
+            if flat:
+                # Two narrow dispersions present in both parts of the scan.
+                energy[[0, 5, 9]] = [-.54, .36, 1.08]+np.array([.00031, -.00044, -.00062])*index
             levels.extend(energy[:bands])
             x = rng.normal(size=(len(shell), 12)) + 1j*rng.normal(size=(len(shell), 12))
             if index == 0:
@@ -121,8 +124,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
         short, full = base/'short', base/'full'
-        fixture(short, 8, args.gpu)
-        fixture(full, 10, args.gpu)
+        moments = os.environ.get('RESPACK_STATIC_MOMENTS', '').rstrip() == '1'
+        fixture(short, 8, args.gpu, flat=moments)
+        fixture(full, 10, args.gpu, flat=moments)
         template = (short/'input.in').read_text()
         # First use two cutoffs on one spectrum. Then add two new states
         # at every k without changing any of the previous eigenpairs.
@@ -219,6 +223,22 @@ def main():
                     return
             raise AssertionError('Did not reject '+message)
 
+        if moments:
+            if 'static tetrahedron moments enabled' not in (parent/'log.chiqw').read_text():
+                raise AssertionError('Two-node mode inactive')
+            prev = os.environ.pop('RESPACK_STATIC_MOMENTS')
+            reject('Common states')
+            os.environ['RESPACK_STATIC_MOMENTS'] = prev
+            prev = os.environ.pop('RESPACK_STATIC_SERIES')
+            try:
+                direct(full, base/'incompatible', program, launcher, template)
+            except subprocess.CalledProcessError:
+                if 'RESPACK_STATIC_MOMENTS requires' not in (base/'incompatible/log').read_text():
+                    raise
+            else:
+                raise AssertionError('Accepted moments without fallback')
+            finally:
+                os.environ['RESPACK_STATIC_SERIES'] = prev
         # A change in the last k point must be seen, even across a longer spectrum.
         wave = full/'dir-wfn/dat.wfn'
         original = wave.read_bytes()
