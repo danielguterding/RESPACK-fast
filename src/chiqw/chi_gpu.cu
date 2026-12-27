@@ -1129,30 +1129,6 @@ extern "C" int chi_gpu_q_end(zc *chi_host, zc *Y_host, zc *Z_host) {
     CK(cudaMemcpy(Y_host, g.Y, (size_t)NG * nen * 3 * sizeof(zc), cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(Z_host, g.Z, (size_t)NG * nen * 3 * sizeof(zc), cudaMemcpyDeviceToHost));
   }
-  // Completed device-to-host copies. The subsequent inverse uses three n x n arrays.
-  if (g.chi) { CK(cudaFree(g.chi)); g.chi = NULL; }
-  if (g.Y) { CK(cudaFree(g.Y)); g.Y = NULL; }
-  if (g.Z) { CK(cudaFree(g.Z)); g.Z = NULL; }
-  if (g.At) { CK(cudaFree(g.At)); g.At = NULL; }
-  g.At_cap = 0;
-  if (g.A4) { CK(cudaFree(g.A4)); g.A4 = NULL; }
-  g.A4_cap = 0;
-  if (g.Bt) { CK(cudaFree(g.Bt)); g.Bt = NULL; }
-  g.Bt_cap = 0;
-  if (g.T4) { CK(cudaFree(g.T4)); g.T4 = NULL; }
-  g.T4_cap = 0;
-  if (g.wc) { CK(cudaFree(g.wc)); g.wc = NULL; }
-  g.wc_cap = 0;
-  if (g.u4) { CK(cudaFree(g.u4)); g.u4 = NULL; }
-  g.u4_cap = 0;
-  if (g.u) { CK(cudaFree(g.u)); g.u = NULL; }
-  g.u_cap = 0;
-  if (g.coef) { CK(cudaFree(g.coef)); g.coef = NULL; }
-  g.coef_cap = 0;
-  if (g.coef4) { CK(cudaFree(g.coef4)); g.coef4 = NULL; }
-  g.coef4_cap = 0;
-  if (g.hbuf) { CK(cudaFreeHost(g.hbuf)); g.hbuf = NULL; g.hbuf_cap = 0; }
-  if (g.verbose) fprintf(stderr, "tnn_wide release NG=%d\n", NG);
   return 0;
 }
 

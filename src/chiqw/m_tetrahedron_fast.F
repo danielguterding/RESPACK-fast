@@ -653,19 +653,13 @@
           do i4=1,4
             ggk(i4)=-dcmplx(sum((ee2-ee1)*dwgt(:,i4,i3)),-delt)
           end do
-          do isg=1,2
-            dsg=dble(3-2*isg)
-            xxo=0.d0; ffk=dvol(i3)
-            ffk=ffk*dsg; ggs=ggk*dsg
-            call calc(dmna,dmnr,ia1,4
-     $               ,ffk
-     $               ,ggs,ne,em,ca1
-     $               ,xxo)
-            do i4=1,4; do i5=1,4
-              xo(:,imt1(i5,i1))=xo(:,imt1(i5,i1))
-     $                          +xxo(:,i4)*dwgt(i5,i4,i3)
-            end do; end do
-          end do
+          if(ne.ne.1.or.em(1).ne.(0.d0,0.d0))
+     $       error stop 'TNN private static integral at nonzero frequency'
+          call tnn_static_gap(-dble(ggk),delt,0,xxo(1,:))
+          do i4=1,4; do i5=1,4
+             xo(1,imt1(i5,i1))=xo(1,imt1(i5,i1))
+     $         -2.d0*dvol(i3)*xxo(1,i4)*dwgt(i5,i4,i3)
+          end do; end do
         end do
       end do
       end subroutine
@@ -764,6 +758,81 @@
         xo(i,ia4(3))=xo(i,ia4(3))+fk(ia4(3))*x3
         xo(i,ia4(4))=xo(i,ia4(4))+fk(ia4(4))*(x4-x3-x2-x1)
       end do
+      end subroutine
+
+! Integrate lambda_i/(sum lambda_j gap_j - i eta) over a unit-coordinate
+! tetrahedron, volume 1/6. All energies in Hartree. The two static signs
+! and the volume fraction from clipping are applied by the caller.
+      recursive subroutine tnn_static_gap(gap,eta,dep,value)
+      implicit none
+      real(8), intent(in) :: gap(4),eta
+      integer, intent(in) :: dep
+      complex(8), intent(out) :: value(4)
+      real(8) :: center,radius,mag,lo,hi,r(4),h(0:26),p(4),frac
+      complex(8) :: a(4),b(4),zz,phase,coeff
+      integer :: j,k,n,imin,imax
+      lo=minval(gap)
+      hi=maxval(gap)
+      if (.not.(eta.gt.0.d0.and.lo.ge.-1.d-12.and.hi.lt.1.d3)
+     $    .or.dep.gt.72) error stop 'invalid static tetrahedron'
+      center=0.5d0*(hi+lo)
+      mag=sqrt(center*center+eta*eta)
+      radius=(hi-lo)*(0.5d0/mag)
+      if (radius.gt.0.25d0) then
+! Bisect the edge with greatest energy separation. Map barycentric
+! coordinates from the two half-volumes back to the original vertices.
+         imin=minloc(gap,dim=1)
+         imax=maxloc(gap,dim=1)
+         r=gap
+         r(imin)=center
+         call tnn_static_gap(r,eta,dep+1,a)
+         r=gap
+         r(imax)=center
+         call tnn_static_gap(r,eta,dep+1,b)
+         value=0.5d0*(a+b)
+         value(imin)=0.5d0*b(imin)+0.25d0*(a(imin)+b(imax))
+         value(imax)=0.5d0*a(imax)+0.25d0*(a(imin)+b(imax))
+         return
+      endif
+      zz=dcmplx(center,-eta)
+      if (hi.eq.lo) then
+         value=1.d0/(24.d0*zz)
+         return
+      endif
+! Choose the degree so that radius**(n+1) <= 2**(-52).
+      if (radius.le.2.d0**(-9)) then
+         n=5
+      else if (radius.le.2.d0**(-7)) then
+         n=7
+      else if (radius.le.2.d0**(-5)) then
+         n=10
+      else if (radius.le.2.d0**(-4)) then
+         n=12
+      else if (radius.le.2.d0**(-3)) then
+         n=17
+      else
+         n=25
+      endif
+      r=(center-gap)/mag
+      phase=mag/zz
+! Product of four generating functions (1-r_j x)^(-1).
+      h(0)=1.d0
+      h(1:n)=0.d0
+      do j=1,4
+         do k=1,n
+            h(k)=h(k)+r(j)*h(k-1)
+         enddo
+      enddo
+! Repeating vertex j once supplies the factor alpha_j+1.
+      p=1.d0
+      coeff=1.d0/(24.d0*zz)
+      value=coeff
+      do k=1,n
+         p=h(k)+r*p
+         frac=dble(k)/dble(k+4)
+         coeff=coeff*phase*frac
+         value=value+p*coeff
+      enddo
       end subroutine
 
       end module

@@ -256,17 +256,11 @@ contains
     integer :: nsx, npxy
     integer, allocatable :: sxl(:), pxs(:), pxy(:), gp(:), gz(:)
     type(c_ptr) :: plan_y, plan_z
-    real(8) :: old_ef
-    character(80) :: tnn_thr
 
     if (ngrid == 0) then
       write(6,*) 'chi_fast_pairs: chi_fast_init not called'; stop
     end if
     if (N_PAIR <= 0) return
-    call get_environment_variable('TNN_PARENT_EF', tnn_thr)
-    read(tnn_thr,*) old_ef
-    if (old_ef == Ef .or. nen /= 1) error stop 'invalid threshold reweighting'
-    write(6,'(a,2es26.17,i10)') 'tnn_threshold old new count ',old_ef,Ef,N_PAIR
     nthr = omp_get_max_threads()
     scl = 1d0/dble(ngrid)
 
@@ -1145,10 +1139,10 @@ contains
       complex(8), intent(inout) :: Wo(:, :)
       !$omp parallel default(shared)
       block
-        complex(8), allocatable :: e1(:), e2(:), xow(:, :), ca1(:), prior(:, :)
+        complex(8), allocatable :: e1(:), e2(:), xow(:, :), ca1(:)
         complex(8) :: fac
         integer :: lp, ip, jb, ib, ik, ikq, row
-        allocate(e1(NTK), e2(NTK), xow(nen, NTK), ca1(4*nen), prior(nen, NTK))
+        allocate(e1(NTK), e2(NTK), xow(nen, NTK), ca1(4*nen))
         !$omp do schedule(dynamic,1)
         do lp = lpa, lpb
           ip = tpairs(tstart(itl) + lp - 1)
@@ -1161,11 +1155,6 @@ contains
           xow = zzero
           ca1 = zzero
           call ttrhdrn_chi0_pm(dmna, dmnr, nkb1, nkb2, nkb3, imt1, e1, e2, Ef, Ef, delt, nen, em, ca1, xow)
-          if(jb+off_o <= 290 .and. ib+off_v > 292) error stop 'unnecessary pair'
-          prior = zzero
-          ca1 = zzero
-          call ttrhdrn_chi0_pm(dmna, dmnr, nkb1, nkb2, nkb3, imt1, e1, e2, old_ef, old_ef, delt, nen, em, ca1, prior)
-          xow = xow-prior
           do ik = 1, NTK
             ikq = kpq(ik)
             row = ik + NTK*(lp - 1)
@@ -1174,7 +1163,7 @@ contains
           end do
         end do
         !$omp end do
-        deallocate(e1, e2, xow, ca1, prior)
+        deallocate(e1, e2, xow, ca1)
       end block
       !$omp end parallel
     end subroutine phase_b
