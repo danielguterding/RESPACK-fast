@@ -5,7 +5,8 @@ screening parameters. It runs `calc_chiqw` once per limit, preserving
 the polarizability before inversion. Later runs evaluate only the added
 transitions. The script works with the CPU, CUDA and HIP builds on
 `gpu-screening`. A normal invocation of `calc_chiqw` leaves checkpointing
-disabled.
+disabled. For a conditional bound on the values between completed
+points use [the two-inverse test](#bounding-every-intermediate-band-count).
 
 ## Example
 
@@ -237,6 +238,169 @@ Run `python3 local-tools/test_tetra_shift.py` for volume, gap, partial
 band, flat level and symmetry tests. With gfortran the test also
 compares the occupations to `ttct` on three grid shapes using a
 temporary copy of the native module with the routine made public.
+
+## Bounding every intermediate band count
+
+At finite broadening the real screened interaction can have either an
+interior maximum or an interior minimum. For example the real part of
+the scalar inverse along the sequence $1+2i,2+2i,4+2i$ is $0.20,0.25,0.20$.
+Both increments are real and positive. The following test allows a
+complex, nonnormal static dielectric.
+
+Use two **consecutive** `scan_bands.py` checkpoints at the same Fermi
+level. The second must extend the first. All added bands must be
+outside the Wannier projection window. The optional velocity table
+may have been extended. Compute both inverse sets from an identical
+frozen prefix, using the same mesh, basis and numerical settings.
+
+```bash
+python3 util/band_envelope.py scan/b400 scan/b600 limits.npz \
+    --mesh 3 3 3 --orbitals 1-4 --ratio 1.25 --stream-orbitals \
+    --weights build/cuda/src/chiqw/calc_chiqw_weights
+```
+
+Use CuPy on one GPU or `--numpy` for a small CPU test. The weight
+helper comes from the same build as `calc_chiqw`. One shared set of
+Wannier density products is used for both endpoints. Use `--scratch`
+for the temporary products and weights and `--velocity` for a relocated
+velocity file covering both checkpoints. The ratio is a **trial**
+for the matrix test below. A smaller successful value gives a tighter
+lower bound. If the check fails, try a larger value or a shorter band
+range. Budget at least six complex square matrices of the largest order
+plus panels, work space and library overhead. This test needs complete
+inverse blocks. It does not construct an intermediate inverse.
+
+For coefficients $c_{ij}$ of the product density, read the correction
+in eV relative to the **same bare interaction** at all band counts.
+The output limits are already matrices on ordered pairs. For example,
+use a neutral contrast as follows.
+
+```python
+import numpy as np
+with np.load("limits.npz") as d:
+    n = len(d["orbitals"])
+    c = np.zeros((n, n))
+    c[0, 0], c[1, 1] = 1., -1.
+    c = c.ravel()/np.sqrt(2.)
+    v = d["V"].swapaxes(2, 3).reshape(n*n, n*n)
+    bare = np.vdot(c, v @ c).real
+    size = np.vdot(c, c).real
+    lo = bare + np.vdot(c, d["lower"] @ c).real - d["lower_error_eV"]*size
+    hi = bare + np.vdot(c, d["upper"] @ c).real + d["upper_error_eV"]*size
+    print(d["bands"], lo, hi)
+```
+
+The result covers every intermediate integer band count. It also
+covers arbitrary subsets of the added transition rows satisfying
+the same hypotheses. The two limits hold for **all** $c$ together.
+Individual off-diagonal entries are not ordered by this statement.
+
+### Conditions and derivation
+
+Write $\mathcal H(M)=(M+M^\dagger)/2$, and $X_j=A_j^{-1}=H_j+iK_j$
+with Hermitian $H_j,K_j$ for the earlier and later endpoint $j=0,1$.
+Assume $H_j\succ0$. For an intermediate dielectric $A$ assume
+
+$$
+ \mathcal H(A-A_0)\succeq 0,\qquad
+ A_1-A=C^\dagger(I+iT)C,\qquad T=T^\dagger,\quad \|T\|\le\kappa.
+$$
+
+These conditions hold in exact arithmetic for a fixed sum of
+transition outer products with added coefficients $w$ satisfying
+$\operatorname{Re}w\ge0$ and $|\operatorname{Im}w|\le
+\kappa\operatorname{Re}w$. Absorb $\sqrt{\operatorname{Re}w}$ in
+each row and drop zero coefficients. The script re-evaluates the
+added weights, allowing zeros from the excitation limit. The largest
+ratio in each star is recorded with a numerical allowance. The
+cRPA factors are one for the added bands.
+
+For a proposed $\lambda>1$ verify
+
+$$
+ \begin{pmatrix} H_0 & K_0\\ K_0 & \lambda H_1-H_0\end{pmatrix}\succ0 .
+$$
+
+Write $P_j=K_jH_j^{-1}K_j$. The Schur complement and the
+[passivity identity](README-w4-gpu.md#exact-limit-for-a-passive-addition)
+give $\mathcal H(A_0)^{-1}=H_0+P_0\preceq\lambda H_1$ and
+$\mathcal H(A_1)\preceq H_1^{-1}$. Hence
+
+$$
+  C^\dagger C=\mathcal H(A_1-A)\preceq
+  (1-1/\lambda)H_1^{-1}=mH_1^{-1}.
+$$
+
+Let $d=1/(1+\kappa^2)$ and require $d>m$. By the inverse update formula,
+
+$$
+  A^{-1}-X_1=X_1 C^\dagger Q C X_1,\qquad
+  Q^{-1}=(I+iT)^{-1}-C X_1 C^\dagger.
+$$
+
+Here $\mathcal H(Q^{-1})\succeq (d-m)I$, so
+$\|I-2(d-m)Q\|\le1$ by multiplying the inequality on both sides
+by $Q^\dagger,Q$. On a column $x$ use $p=CH_1x$, $s=CK_1x$.
+The real part of $(p-is)^\dagger Q(p+is)$ is at least
+$-\|s\|^2/(d-m)$. This follows by bounding the product of the
+two norms by half the sum of their squares. Since
+$\|s\|^2\le m\,x^\dagger P_1x$, the combined result is
+
+$$
+ \boxed{H_1-\frac{(\lambda-1)(1+\kappa^2)}
+ {1-(\lambda-1)\kappa^2}\,P_1
+ \ \preceq\ \mathcal H(A^{-1})\ \preceq\ H_0+P_0 .}
+$$
+
+The upper side uses ordinary passivity from the first endpoint.
+The coefficient on the lower side is computed as a rational number
+from the chosen binary64 constants and rounded upwards. The largest
+coefficient over the blocks suffices for the summed tensor, since
+each exact $P_1$ is positive semidefinite. The three optical
+directions are treated independently before averaging.
+
+### What the checks verify
+
+The matrix test uses a triangular witness with blocks
+$L,0$ in the first row and $S^\dagger,R$ in the second. For a common positive shift $\delta$,
+compute full residuals for $H_0-\delta I-LL^\dagger$, $K_0-LS$,
+and $\lambda H_1-H_0-\delta I-S^\dagger S-RR^\dagger$.
+The maximum of the two diagonal Frobenius bounds plus the off-diagonal
+Frobenius bound must be strictly below $\delta$. No accuracy assumption
+on the proposed factors or the triangular solve is required.
+The output includes each shift, margin and residual allowance.
+
+The [same binary64 assumptions](README-w4-gpu.md#exact-limit-for-a-passive-addition)
+apply. For order $n\le65536$ each residual receives an additional
+$64n\,2^{-53}$ times the sum of the contributing input norm bounds.
+For each product use the product of factor Frobenius norms. This
+covers componentwise complex dot-product errors and assembly by
+addition, scaling and conjugation. Norms include the guard used by
+`passive_response.py`. The final scalar allowances cover contraction
+and assembly of the two correction forms on the supplied data.
+
+The bound assumes that the two endpoint inverses describe the stated
+additive dielectric path. It does not certify rounding in the original
+construction of those inverses, correspondence of the integrated
+weights to exact physical integrals, Fourier fields, the bare
+interaction or subsequent scalar evaluations. The program checks
+input fingerprints, direct descent of the scan, signs, phases and
+the displayed matrix test. The result is conditional on the path.
+It covers no bands above the higher endpoint and makes no claim
+about a many-body spin gap.
+
+```bash
+python3 local-tools/test_band_envelope.py
+python3 local-tools/test_band_envelope.py --program build/cpu/src/chiqw/calc_chiqw
+# For CUDA add --cuda and use the CUDA executable.
+```
+
+The first test exercises 512 subsets of complex transition rows,
+both kinds of interior extremum and rejection of invalid hypotheses.
+The second compares all product directions for 7 through 10 bands
+with an independent reciprocal convolution. It uses two endpoint
+inverses per block to bound the interval and fresh screening runs
+at 8 and 9 bands to test the result.
 
 ## Limits and verification
 
