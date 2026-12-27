@@ -29,6 +29,8 @@ For band-cRPA with a nonlocal potential, [read external velocity
 matrix elements](README-velocity.md) for the zero-momentum response.
 If the kinetic scan is already complete, [update only the three
 Gamma inverses](README-velocity.md#updating-a-saved-kinetic-calculation).
+For a saved kinetic tensor, [project the change directly](README-velocity.md#compact-update-of-the-interaction)
+without storing any new inverse matrices.
 For nearly equal gaps there is an optional [static tetrahedron
 integral](README-static-series.md) with a series remainder bound.
 

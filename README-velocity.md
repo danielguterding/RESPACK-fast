@@ -106,7 +106,7 @@ auxiliary files. On the device the inverse step uses panels of
 $n$ times `--dielectric-columns` entries and a few length-$n$ vectors.
 No new dense factorization is needed.
 
-The output directory must be new. It links the wave functions,
+The output directory must be new. In the default mode it links the wave functions,
 Wannier data and unchanged finite-momentum folders to the original
 source. Treat these links as read-only. Three new static Gamma
 records can be used directly for tensor calculations or [cutoff
@@ -157,7 +157,7 @@ dense test vector from each side. The code checks the corresponding
 actions of $AX$ and $XA$ with the separately saved susceptibility,
 including its SHA-256 fingerprint. The residual limit is $10^{-8}$
 in vector 2-norm divided by the greater of one and the reference
-norm. On the second read it checks the input payload fingerprint
+norm. For dense output the second read checks the input payload fingerprint
 and both updated actions. The solve and update tests use $10^{-9}$.
 The two-by-two matrix must have smallest singular value above
 $10^{-10}\max(1,\sigma_{\max})$. These numerical checks sample the
@@ -171,6 +171,78 @@ residual does not bound errors from a mixed-precision source, FFT
 wraparound, or an inaccurate external derivative. Compare a fresh
 velocity calculation with the same precision and integration
 settings before using this path in a convergence study.
+
+## Compact update of the interaction
+
+If a kinetic four-index tensor already exists, project only the
+change. The `--compact` option reads each original Gamma inverse and
+its susceptibility once and writes **no** new dense inverse. The
+storage for the inverse changes drops from $48n^2$ to $192n$ bytes
+for $n$ dielectric rows, excluding file headers and metadata.
+The projection needs the original `dat.wan` and the kinetic scan.
+It uses just the zero-momentum products and works one full-zone
+point at a time on the primitive cell.
+
+```bash
+python3 util/update_velocity.py scan/b800 velocity.bin compact \
+  --mesh 3 3 3 --weights build/cuda/src/chiqw/calc_chiqw_weights --compact
+python3 util/project_velocity.py compact change.npz --orbitals 1-3,6 \
+  --field-batch 2 --expand
+```
+
+Use the same orbitals, order and primitive `--grid` as the original
+kinetic W4 calculation. The grid defaults to the same sufficient
+no-alias test. Add `--allow-aliasing` only to reproduce a deliberately
+coarse grid. Both utilities take `--cpu` for the NumPy reference.
+Use `--source` on the projection command if the kinetic scan has
+moved. The script checks the scan manifest, basis files, factor and
+Wannier hashes and the overlap of the selected orbitals. It does
+not read the dense inverse entries in the projection step. The
+`dir-eps` file layout must still be present.
+
+Both ordinary and compact updates save `velocity-factors.npz`.
+For one direction the change in the inverse is
+$L R=-XU(I_2+VXU)^{-1}VX$. The head change is the $(0,0)$ entry of
+this product, so it includes both wings. In compact mode the
+checks of the updated actions use the factors directly. There is
+no second pass over the inverse. The report's `uniform_change_eV`
+is the head contribution to the change in the screened tensor.
+The rest can matter even for neutral densities.
+
+Write $F_{ij,G}$ for the Wannier product at Gamma including
+$1/|G|$ for $G\ne0$, zero at $G=0$. The regular part of the change
+is proportional to
+$(FL)_{ij,t}(RF^\dagger)_{t,lk}$ summed over two columns and
+three directions. To obtain these small matrices, Fourier transform
+the six left columns and the adjoints of the six right rows into
+twelve periodic potentials. The momentum sum of the matrix
+elements of each potential uses only equal incoming and outgoing
+momenta. In a supercell FFT this follows from conservation of the
+mesh index modulo each mesh dimension. At fixed momentum the
+common Bloch phase cancels in the products. The primitive-cell
+calculation therefore also reproduces the same wrapped terms
+when using a matching coarse grid.
+
+The output contains two `(6,m,m)` arrays for $m$ selected orbitals
+and a real scalar `uniform_eV`. The left array includes the
+directional average and unit conversion. Recover the full change
+in eV in the same index order as [W4](README-w4-gpu.md).
+
+```python
+import numpy as np
+
+with np.load('change.npz') as data:
+    m = len(data['orbitals'])
+    change = np.einsum('tij,tlk->ijkl', data['left'], data['right'])
+    change += data['uniform_eV'] * np.einsum('ij,kl->ijkl', np.eye(m), np.eye(m))
+    # With --expand this is also available as data['delta_W'].
+```
+
+Add this change once to the **matching** kinetic `W`. The bare
+interaction is unchanged. Check the original scan, projection, grid
+and label order before adding tensors. The utility records hashes
+of the scan, Wannier file and factors. It cannot verify the
+provenance of a separate tensor that the caller loads later.
 
 ### Independent test of the update
 
@@ -188,6 +260,13 @@ tests. Every entry of the three-orbital screened tensor agreed to
 $4.5\times10^{-16}$ eV. Corrupt inverse and susceptibility data,
 a wrong gauge, inconsistent FFT dimensions, a repeated correction
 and a singular small system were rejected.
+
+The projected update agreed with the difference of two full
+supercell contractions within $1.1\times10^{-15}$ eV on these
+CPU tests. They included an orbital permutation and a coarse
+rectangular grid. A separate comparison with eleven independent
+complex potentials agreed within $1.9\times10^{-15}$ in absolute
+value. A damaged factor file and a different parent were rejected.
 
 ## Test of the native option
 

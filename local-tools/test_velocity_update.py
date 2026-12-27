@@ -18,6 +18,7 @@ from test_screening_chain import wannier
 from test_probe_eps_gpu import fractional
 from static_response import Model
 import update_velocity as update
+import project_velocity as projection
 
 
 def table(model, path):
@@ -81,6 +82,73 @@ def compare(model, direct, folder, xp):
     print(f"Maximum W difference {np.max(abs(test['W']-ref['W'])):.6g} eV", flush=True)
 
 
+def projected_fields(model, xp):
+    """High-signal test of complex fields against the full supercell product FFT."""
+    shape, _ = w4.fft_layout(model.stars, model.mesh)
+    grid = tuple(int(d//m) for d, m in zip(shape, model.mesh))
+    path = model.path/'dir-wan/dat.wan'
+    psi, _ = w4.orbitals(path, model.stars, model.mesh, shape, '3,1,2', np)
+    star, = [s for s in model.stars if len(s.blocks) == 3]
+    g = star.g[star.keep]
+    rng = np.random.default_rng(515)
+    rows = rng.normal(size=(11, len(g)))+1j*rng.normal(size=(11, len(g)))
+    # Explicit supercell transform for every ordered pair and every field.
+    order = w4.indices(-g*model.mesh, shape)
+    expected = []
+    for a in psi:
+        for b in psi:
+            q = np.fft.fftn((a.conj()*b).reshape(shape)).ravel()[order]
+            expected.append(rows@q/len(a))
+    expected = np.array(expected).T.reshape(-1, 3, 3)
+    with path.open('rb') as f:
+        assert (w4.marker(f), w4.marker(f), w4.marker(f)) == (4, 3, 4)
+        packets = w4.packets(f, model.stars, np.ones(3, dtype=int), grid, 3, np.array([2, 0, 1]))
+        fields = projection.normalized_fft(xp.asarray(rows), xp.asarray(w4.indices(g, grid)), grid, xp)
+        value, _, count = projection.project(packets, fields, 4, xp)
+    assert count == 27 and np.max(abs(value[:, 0, 2])) > .001
+    np.testing.assert_allclose(value, expected, rtol=0., atol=1.e-12)
+    print(f'Maximum field projection difference {np.max(abs(value-expected)):.6g}', flush=True)
+
+
+def compact_check(source, model, direct, folder, compact, xp):
+    """Compare every projected entry with the difference of two full supercell sums."""
+    if (compact/'dir-eps').exists() or not (compact/'velocity-update.json').is_file():
+        raise AssertionError('Expected factor-only output')
+    a = json.loads((folder/'velocity-update.json').read_text())
+    b = json.loads((compact/'velocity-update.json').read_text())
+    if not b['compact'] or a['compact'] or any('output_sha256' in d for d in b['directions']):
+        raise AssertionError('Inconsistent factor-only report')
+    worst = 0.
+    for grid, sel, block in ((None, None, 1), ([7, 8, 9], '3,1', 5)):
+        args = dict(grid=grid, allow_alias=bool(grid), selection=sel)
+        kinetic = w4.run(source, model.mesh, **args)
+        fresh = w4.run(direct, model.mesh, **args)
+        ref = fresh['W']-kinetic['W']
+        diff = projection.run(compact, root=source, **args, xp=xp, expand=True, field_batch=block)
+        if not np.array_equal(diff['orbitals'], fresh['orbitals']) or diff['uniform_eV'] != b['uniform_change_eV']:
+            raise AssertionError('Wrong projected labels or scalar')
+        np.testing.assert_allclose(ref, diff['delta_W'], rtol=0., atol=2.e-13)
+        unit = np.einsum('ij,kl->ijkl', np.eye(len(ref)), np.eye(len(ref)))
+        body = ref-unit*diff['uniform_eV']
+        print(f'Maximum regular correction {np.max(abs(body)):.6g} eV', flush=True)
+        if not np.max(abs(body)) > 1.e-10:
+            raise AssertionError('No regular body correction')
+        worst = max(worst, np.max(abs(diff['delta_W']-ref)))
+        saved = projection.run(folder, **args, xp=xp)
+        if 'delta_W' in saved:
+            raise AssertionError('Unrequested dense tensor')
+        check = projection.tensor(saved['left'], saved['right'], saved['uniform_eV'])
+        np.testing.assert_allclose(check, ref, rtol=0., atol=1.e-10)
+    print(f'Maximum projected difference {worst:.6g} eV', flush=True)
+    file = compact/'velocity-factors.npz'
+    raw = file.read_bytes()
+    file.write_bytes(raw[:-1])
+    reject(lambda: projection.run(compact, xp=xp), 'Wrong factors')
+    file.write_bytes(raw)
+    reject(lambda: projection.run(compact, root=direct, xp=xp), 'Different kinetic scan')
+    reject(lambda: projection.run(compact, grid=[2]*3, xp=xp), 'aliases the wavefunctions')
+
+
 def exercise(root, program, helper, launcher, xp, rotate):
     root.mkdir()
     for key in list(os.environ):
@@ -105,6 +173,7 @@ def exercise(root, program, helper, launcher, xp, rotate):
         template = scan.shift_input(template, .45)
     grid = [3]*3
     model = Model(source, grid)
+    projected_fields(model, xp)
     velocity = root/'velocity.bin'
     table(model, velocity)
     os.environ['RESPACK_VELOCITY_FILE'] = str(velocity.resolve())
@@ -123,6 +192,10 @@ def exercise(root, program, helper, launcher, xp, rotate):
         name = folder/'dir-eps'/f"q{report['q']:03d}"/stats['file']
         assert stats['output_sha256'] == hashlib.sha256(name.read_bytes()).hexdigest()
     compare(model, direct, folder, xp)
+    compact = root/'compact'
+    update.run(source, velocity, compact, grid, helper, xp=xp, compact=True, batch=4,
+               field_batch=3, final_batch=3, dielectric_columns=2)
+    compact_check(source, model, direct, folder, compact, xp)
     reject(run, 'new output')
     reject(lambda: run(root/'twice', direct), 'kinetic-only')
     if rotate:

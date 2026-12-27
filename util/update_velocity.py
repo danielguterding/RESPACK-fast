@@ -14,7 +14,7 @@ import struct
 
 import numpy as np
 
-from calc_w4_gpu import clear, host, inverse_panels, require, space
+from calc_w4_gpu import EV, clear, host, inverse_panels, require, space
 from reduce_eps_gpu import write_panels
 from scan_bands import digest, transition_grid, velocity_hash
 from static_response import Model, Response, device_rows, normalized_fft, physical
@@ -156,7 +156,7 @@ def check_source(f, sha, op, z, w, xz, wx, width):
 
 
 def update(star, output, op, u, v, f, sha, width, *, limit=2147483639):
-    """Two reads of one inverse, one read of the corresponding band sum."""
+    """Read one inverse and its band sum. Read the inverse again only for dense output."""
     n, xp = len(u), op.xp
     # Include two dense probes even if the requested correction is zero.
     rng = np.random.default_rng(20261227)
@@ -176,6 +176,15 @@ def update(star, output, op, u, v, f, sha, width, *, limit=2147483639):
     source = check_source(f, sha, op, z, w, xz, wx, width)
     vx = wx[:2]
     left, right, info = solve_core(u, v, xz[:, :2], vx)
+    # X' - X = -left @ vx. Also test the two actions without ever
+    # constructing the product. This suffices for factor-only output.
+    tests = [relative(xz[:, :2]-left@(vx@u), left),
+             relative((vx-(v@left)@vx).T, right.T)]
+    require(all(x < 1.e-9 for x in tests), 'Woodbury factor check failed')
+    info.update(source_residual=source, factor_residual=max(tests),
+                inverse_payload_sha256=initial.hexdigest())
+    if output is None:
+        return info, -left, vx
     final = hashlib.sha256()
     yu, vy = xp.zeros_like(zd[:, :2]), xp.empty_like(wd[:2])
     l, r = xp.asarray(left), xp.asarray(vx)
@@ -195,12 +204,11 @@ def update(star, output, op, u, v, f, sha, width, *, limit=2147483639):
     require(initial.digest() == final.digest(), 'Gamma inverse changed during update')
     checks = [relative(host(xp, yu), left), relative(host(xp, vy).T, right.T)]
     require(all(x < 1.e-9 for x in checks), 'Woodbury action check failed')
-    return dict(**info, source_residual=source, update_residual=max(checks),
-                inverse_payload_sha256=initial.hexdigest(), output_sha256=new)
+    return dict(**info, update_residual=max(checks), output_sha256=new), -left, vx
 
 
 def run(root, velocity, output, mesh, program, *, batch=16, field_batch=3, final_batch=0,
-        dielectric_columns=1024, scratch=None, xp=np):
+        dielectric_columns=1024, scratch=None, compact=False, xp=np):
     """Use a new folder for the corrected static response. Never modify the checkpoint."""
     root, velocity = Path(root).resolve(strict=True), Path(velocity).resolve(strict=True)
     output = Path(output)
@@ -220,7 +228,7 @@ def run(root, velocity, output, mesh, program, *, batch=16, field_batch=3, final
     iq, = [j for j, star in enumerate(model.stars) if len(star.blocks) == 3]
     star = model.stars[iq]
     n = len(star.keep)
-    space(output.parent, 3*16*n*n+256*n+4096)
+    space(output.parent, (0 if compact else 3*16*n*n)+320*n+16384)
     block = model.manifest['blocks'][iq]
     require((block['q'], block['ng'], block['axes']) == (iq+1, n, 3), 'Wrong Gamma block')
     print(f'Evaluating all Gamma changes on grid {grid} for {model.n} bands', flush=True)
@@ -231,26 +239,29 @@ def run(root, velocity, output, mesh, program, *, batch=16, field_batch=3, final
     clear(xp)
     output.mkdir()
     eps = output/'dir-eps'
-    eps.mkdir()
-    for name in ('dir-wfn', 'dir-wan'):
-        (output/name).symlink_to((root/name).resolve(strict=True), target_is_directory=True)
-    for name in ('dat.wgrid', 'dat.ttrhdrn', 'dat.chi_cutoff'):
-        shutil.copyfile(root/'dir-eps'/name, eps/name)
-    for j in range(len(model.stars)):
-        if j != iq:
-            dest = eps/f'q{j+1:03d}'
-            dest.symlink_to((root/'dir-eps'/dest.name).resolve(strict=True), target_is_directory=True)
     dest = eps/f'q{iq+1:03d}'
-    dest.mkdir()
-    shutil.copyfile(root/'dir-eps'/dest.name/'dat.sq', dest/'dat.sq')
+    if not compact:
+        eps.mkdir()
+        for name in ('dir-wfn', 'dir-wan'):
+            (output/name).symlink_to((root/name).resolve(strict=True), target_is_directory=True)
+        for name in ('dat.wgrid', 'dat.ttrhdrn', 'dat.chi_cutoff'):
+            shutil.copyfile(root/'dir-eps'/name, eps/name)
+        for j in range(len(model.stars)):
+            if j != iq:
+                finite = eps/f'q{j+1:03d}'
+                finite.symlink_to((root/'dir-eps'/finite.name).resolve(strict=True), target_is_directory=True)
+        dest.mkdir()
+        shutil.copyfile(root/'dir-eps'/dest.name/'dat.sq', dest/'dat.sq')
     np.savez(output/'velocity-change.npz', head=head, column=col, row=row, zero=op.zero)
-    report = dict(source=str(root), velocity=str(velocity), bands=model.n, occupied=model.occ,
+    report = dict(compact=compact, source=str(root), velocity=str(velocity), bands=model.n, occupied=model.occ,
                   mesh=model.mesh.tolist(), backend=xp.__name__, transition_grid=grid,
                   q=iq+1, ng=n, cutoff_Ry=float(model.source_cutoff), series=model.series,
                   dielectric_columns=dielectric_columns, batch=batch, field_batch=field_batch,
                   final_batch=final_batch, velocity_prefix_sha256=prefix, source_sha256=model.fingerprints,
                   helper_sha256=command_hash, log_sha256=log_hash, gamma_sum_sha256=block['sha256'],
                   change_sha256=digest(output/'velocity-change.npz'), directions=[])
+    lhs = np.empty((3, n, 2), dtype=np.complex128)
+    rhs = np.empty((3, 2, n), dtype=np.complex128)
     sha = hashlib.sha256()
     with (root/'dir-sum'/f'{dest.name}.bin').open('rb') as f:
         header = f.read(20)
@@ -258,12 +269,20 @@ def run(root, velocity, output, mesh, program, *, batch=16, field_batch=3, final
         sha.update(header)
         for axis, path in enumerate(star.blocks):
             u, v = factors(op.zero, head[axis], col[axis], row[axis])
-            stats = update(replace(star, blocks=[path]), dest/path.name, op, u, v, f, sha, dielectric_columns)
+            out = None if compact else dest/path.name
+            stats, lhs[axis], rhs[axis] = update(replace(star, blocks=[path]), out, op, u, v, f,
+                                                 sha, dielectric_columns)
             clear(xp)
             report['directions'].append(dict(axis=axis+1, file=path.name, **stats))
-            print(f'Updated {path.name}, source residual {stats["source_residual"]:.4g}, '
-                  f'update residual {stats["update_residual"]:.4g}', flush=True)
+            print(f'Factored {path.name}, source residual {stats["source_residual"]:.4g}, '
+                  f'factor residual {stats["factor_residual"]:.4g}', flush=True)
         require(not f.read(1) and sha.hexdigest() == block['sha256'], 'Changed Gamma band sum')
+    heads = np.sum(lhs[:, op.zero, :]*rhs[:, :, op.zero], axis=1)
+    bare = EV*(2/np.pi)*(6*np.pi**2/(model.volume*len(model.members)))**(1/3)
+    report['uniform_change_eV'] = float(bare*heads.real.mean())
+    np.savez(output/'velocity-factors.npz', left=lhs, right=rhs, zero=op.zero)
+    report['factors_sha256'] = digest(output/'velocity-factors.npz')
+    print(f'Uniform part of W change {report["uniform_change_eV"]:.12g} eV', flush=True)
     require(model.verify() == model.fingerprints and digest(program) == command_hash and
             digest(root/'log.chiqw') == log_hash and velocity_hash(velocity, len(model.stars), model.n) == prefix,
             'Inputs changed during velocity update')
@@ -285,6 +304,7 @@ def main():
     parser.add_argument('--field-batch', type=int, default=3, help='Wings per projection and FFT tile')
     parser.add_argument('--final-batch', type=int, default=0, help='Maximum final bands on device, 0 for all')
     parser.add_argument('--dielectric-columns', type=int, default=1024, help='Inverse and susceptibility panel width')
+    parser.add_argument('--compact', action='store_true', help='Save the inverse change factors only, omit dir-eps')
     parser.add_argument('--numpy', '--cpu', action='store_true', help='Use the NumPy reference backend')
     args = parser.parse_args()
     program = shutil.which(args.weights)
@@ -295,7 +315,7 @@ def main():
         import cupy as xp
     run(args.source, args.velocity, args.output, args.mesh, program, batch=args.batch,
         field_batch=args.field_batch, final_batch=args.final_batch, dielectric_columns=args.dielectric_columns,
-        scratch=args.scratch, xp=xp)
+        scratch=args.scratch, compact=args.compact, xp=xp)
 
 
 if __name__ == '__main__':
