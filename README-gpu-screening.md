@@ -505,8 +505,8 @@ are needed to extract the source.
 | 2606 | `c32e7bf2f3dc` | Nonlocal velocity |
 | 2642 | `71e7719a8e74` | Larger band windows |
 | 2792 | `204540fcec04` | Occupation threshold update |
-| 2843 | `e041240ee44a` | Static tetrahedron integral, first build |
-| 2844 | `ed90da2c9aab` | Static tetrahedron integral, revised diagnostic |
+| 2843 | `e041240ee44a` | Failed to compile because a fixed-form string exceeded column 72 |
+| 2844 | `ed90da2c9aab` | Static tetrahedron integral, compiled after shortening the diagnostic |
 | Port 1 | `dcfc8cf0504a` | CUDA kernels before adding the test target |
 | Port 2 | `5b2dd5f3c941` | Same kernels with the test target |
 | Four-index preview | `89cc1b7de33c` | First GPU contraction script |
