@@ -142,6 +142,11 @@ set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
 add_subdirectory(src)
 add_subdirectory(util)
 
+option(RESPACK_SCREENING_TESTS "Register the synthetic screening suite with CTest" OFF)
+if(RESPACK_SCREENING_TESTS)
+  include(cmake/ScreeningTests.cmake)
+endif()
+
 install(FILES README.md README-zen-opt.md README-gpu.md README-gpu-screening.md
   README-w4-gpu.md README-band-scan.md README-reduce-eps.md README-velocity.md
   README-static-series.md README-probe-eps.md README-qe-extend.md README-qe-count.md

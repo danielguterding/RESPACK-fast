@@ -33,6 +33,17 @@
 
 ---
 
+## Starting with the gpu-screening branch
+
+Use the [CMake instructions for this branch](README-gpu-screening.md#build-and-run).
+The optional screening utilities use Python 3 with NumPy, SciPy for
+some solves and CuPy for GPU postprocessing. Run the
+[synthetic tests](README-gpu-screening.md#running-the-screening-regression-suite)
+before trying a material calculation. The native four-index code
+contains a [correction for fractional translations](README-w4-gpu.md#native-four-index-symmetry-correction).
+The upstream instructions below describe the older distribution
+and its separate Python 2 tools.
+
 ## RESPACK
 
 ## License

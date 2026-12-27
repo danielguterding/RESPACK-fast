@@ -99,6 +99,60 @@ above to restore the parent branch settings. For HIP, leave
 head calculation requires a supported rocBLAS target and `blas` or
 `fp64` on those GPUs. An incompatible request stops with a diagnostic.
 
+## Running the screening regression suite
+
+The CMake option `RESPACK_SCREENING_TESTS=ON` registers synthetic
+tests with CTest and builds the corresponding check executables.
+It defaults to off. Start in a shell without RESPACK run settings.
+Use Python 3.9 or later with NumPy and SciPy, the usual MPI installation
+and two available MPI ranks. With `gfortran` on `PATH`, this includes
+three independent tetrahedron tests. None of the synthetic tests
+needs a material directory, a pseudopotential or an installation of QE.
+
+```bash
+cmake -S . -B build/cpu -DRESPACK_SCREENING_TESTS=ON
+cmake --build build/cpu --parallel 2
+(cd build/cpu && ctest -L screening --output-on-failure)
+```
+
+The CPU suite checks message slicing, the native four-index program,
+the band scan, kinetic and external velocities, transitions on padded
+grids, cutoff reduction, the response probes, omitted bands and the
+end-to-end comparison with direct convolution. To run one test use
+`ctest -R '^screening.cpu.band_tail$' --output-on-failure` from the
+build directory. For MPI launchers that need initial flags pass a
+CMake list, for example `-DMPIEXEC_PREFLAGS="--bind-to;none"` for
+Open MPI. The synthetic Python drivers support flags **before** the
+program name. `MPIEXEC_POSTFLAGS` applies only to the native MPI test.
+
+For a node with two NVIDIA GPUs, select the architecture and the
+Python interpreter for that environment. The following example
+targets an L40S and includes CuPy.
+
+```bash
+cmake -S . -B build/cuda -DRESPACK_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89 \
+    -DRESPACK_SCREENING_TESTS=ON -DRESPACK_DEVICE_TESTS=ON \
+    -DRESPACK_CUPY_TESTS=ON -DPython3_EXECUTABLE="$(command -v python3)"
+cmake --build build/cuda --parallel 2
+(cd build/cuda && ctest -L '^(cuda|cupy)$' --output-on-failure)
+```
+
+The labels `cpu`, `cuda`, `hip` and `cupy` select independent groups.
+The device tests include direct kernel checks, an external-velocity
+scan, the two-group MPI grid test and the full screening chain.
+`ctest -L kernel --output-on-failure` uses a single visible device.
+The GPU cases share a CTest resource lock. Reserve hardware before
+launching CTest. A GPU build alone does not register device tests.
+
+On supported AMD hardware configure `RESPACK_HIP=ON` with the HIP
+build settings and select `-L hip` for native device tests.
+`RESPACK_CUPY_TESTS` is independent of `RESPACK_DEVICE_TESTS`.
+Enable it only with a working CuPy installation. It adds device
+checks of the Python solvers and probes, and enables the CuPy
+reductions in the native device tests. The optional [silicon
+calculations](README-band-tail.md) using an installed QE executable
+are separate from this synthetic suite.
+
 ## Excluding FFT aliasing in transition densities
 
 Set `export RESPACK_FFT_GRID=padded` before launching `calc_chiqw`
