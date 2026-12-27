@@ -27,6 +27,8 @@ if the executable is outside `PATH`. The helper is an ordinary Fortran
 process using the static tetrahedron implementation in `calc_chiqw`. It
 runs once per irreducible point. Avoid an MPI launcher around the probe.
 
+- The [empty-band tail](README-band-tail.md) adds an interval for further
+  bands at the target cutoff with either an assumed or a checked QE edge.
 - [`--all-products`](#including-all-fourier-products) replaces `--cutoff`
   to include every transition Fourier component of the fixed input basis.
 - `--orbital i` selects the density of Wannier orbital $i$, numbered from

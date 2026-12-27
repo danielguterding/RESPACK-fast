@@ -204,7 +204,7 @@ def gcr_block(yz, residual, raw, apply, precondition, count, factors, floor, goa
     return raw, counts
 
 
-def refine(x, yz, action, update, initial, factors, steps, goal, gcr, xp, label):
+def refine(x, yz, action, update, initial, factors, steps, goal, gcr, xp, label, observe=None):
     """Refine a pair of trial solutions. The initial action is shared by the two spheres."""
     t = x.shape[1]
     mid, best = np.zeros(t), np.full(t, np.inf)
@@ -228,6 +228,8 @@ def refine(x, yz, action, update, initial, factors, steps, goal, gcr, xp, label)
         if label:
             print(f'{label} step={step} half-width={1000*half:.6g} meV', flush=True)
         if step == steps or half <= goal:
+            if observe is not None:
+                observe(yz, ayaz, floor)
             break
         if gcr:
             raw, counts = gcr_block(yz, residual, raw, lambda p: action(p)[0], update,
@@ -309,7 +311,7 @@ def combine_sweeps(cuts, blocks, bare, source_lo, source_hi):
                 point_change_eV=(points-old).tolist(), range_change_eV=(ranges-old).tolist())
 
 
-def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0, cuts=None):
+def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0, cuts=None, tail=None):
     star = op.model.stars[op.iq]
     src = replace(star, blocks=[star.blocks[axis]])
     source_hash = digest(src.blocks[0])
@@ -348,8 +350,12 @@ def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0, cuts=Non
     label = f'q={op.iq+1} direction={axis+1}'
     small = refine(x[low], yz[low], restricted, lambda p: update(p, compact), (ayaz[low], floor),
                    factors, steps if gcr else 0, .5*goal, gcr, xp, label+' source' if gcr else '')
+    def measure(v, av, a):
+        extra['band_tail'] = tail.evaluate(op, axis, x, v, av, a, factors)
+
     large = refine(x, yz, lambda p: op.apply(p, axis), update, (ayaz, floor), factors, steps,
-                   max(0., goal-small['best_half_width_eV']), gcr, xp, label+' target')
+                   max(0., goal-small['best_half_width_eV']), gcr, xp, label+' target',
+                   observe=measure if tail is not None else None)
     passes = sum(len(d['trace'])+len(d['gcr_raw_columns']) for d in (small, large))-1
     require(source_hash == digest(src.blocks[0]), 'Small inverse changed during iteration')
     return dict(direction=axis+1, inverse_sha256=source_hash, initial_relative_residual=error,
@@ -363,7 +369,8 @@ def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0, cuts=Non
 def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, iterations=3,
         density_matrix=None, stream_orbitals=False,
         goal_meV=.01, source_tolerance=1.e-5, batch=16, field_batch=1, final_batch=0, scratch=None, velocity=None,
-        dielectric_columns=0, gcr=0, sweep=None, all_products=False, extend_density=False, xp=np):
+        dielectric_columns=0, gcr=0, sweep=None, all_products=False, extend_density=False, xp=np,
+        tail_edge_ry=None, tail_audit=None, tail_qe=None):
     tic = time.perf_counter()
     require(density_matrix is None or (orbital is None and contrast is None),
             'Choose orbital labels or a density matrix')
@@ -385,6 +392,12 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
     cuts = None if sweep is None else sweep_points(model.source_cutoff, cutoff, sweep)
     ids = list(range(len(model.stars))) if q is None else [q-1]
     require(0 <= ids[0] < len(model.stars), 'Invalid one-based irreducible point')
+    tail = None
+    if tail_edge_ry is not None or tail_audit is not None:
+        from band_tail import BandTail
+        tail = BandTail(model, ids, tail_edge_ry, tail_audit, tail_qe)
+    else:
+        require(tail_qe is None, 'Use --tail-qe with --tail-edge-ry or --tail-audit')
     target = goal_meV*.001/sum(len(model.stars[i].blocks) for i in ids)
     if support is None:
         shape, _ = w4.fft_layout(model.stars, model.mesh)
@@ -423,7 +436,7 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
         directions = []
         total += bare
         for axis in range(len(star.blocks)):
-            row = solve(op, axis, x, scales, iterations, target, source_tolerance, dielectric_columns, xp, gcr, cuts)
+            row = solve(op, axis, x, scales, iterations, target, source_tolerance, dielectric_columns, xp, gcr, cuts, tail)
             directions.append(row)
             half_meV += 1000*row['best_half_width_eV']
             source_half_meV += 1000*row['source_half_width_eV']
@@ -447,6 +460,8 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
         extra.update(product_support=support.report(), extend_density=extend_density,
                      product_support_sha256=digest(Path(__file__).with_name('product_support.py')),
                      additional_bare_eV=added, target_bare_eV=bare+(added if extend_density else 0.))
+    if tail is not None:
+        extra['band_tail'] = tail.report(blocks, bare+(added if extend_density else 0.), old_lo, old_hi)
     return dict(**extra, scope='Numerical residual estimate for the larger static band-cRPA dielectric at fixed spectrum',
                 complete=q is None, mesh=model.mesh.tolist(), grid=list(grid), backend=xp.__name__,
                 source_sha256=model.fingerprints, weights_sha256=identity,
@@ -491,6 +506,11 @@ def main():
     parser.add_argument('--final-batch', type=int, default=0, help='Maximum final bands on device, 0 for all')
     parser.add_argument('--dielectric-columns', type=int, default=0, help='Stream the small inverse in panels')
     parser.add_argument('--weights', default='calc_chiqw_weights', help='Path or program name of the weight helper')
+    tail = parser.add_mutually_exclusive_group()
+    tail.add_argument('--tail-edge-ry', type=float, help='Assumed absolute lower energy for all omitted bands in Ry')
+    tail.add_argument('--tail-audit', type=Path, nargs='+', metavar='POINT',
+                      help='Use qe_band_count.py point folders to verify energy floors')
+    parser.add_argument('--tail-qe', type=Path, help='qe_nc_beta export for a tail audit or nonlocal velocity')
     parser.add_argument('--velocity', type=Path, help='Relocated external table with the same prefix')
     parser.add_argument('--scratch', type=Path, help='Temporary weight and orbital storage')
     parser.add_argument('--numpy', action='store_true', help='Use the NumPy reference backend')
@@ -508,13 +528,17 @@ def main():
               batch=args.batch, field_batch=args.field_batch, final_batch=args.final_batch,
               scratch=args.scratch, velocity=args.velocity,
               dielectric_columns=args.dielectric_columns, gcr=args.gcr, sweep=args.sweep,
-              all_products=args.all_products, extend_density=args.extend_density, xp=xp)
+              all_products=args.all_products, extend_density=args.extend_density, xp=xp,
+              tail_edge_ry=args.tail_edge_ry, tail_audit=args.tail_audit, tail_qe=args.tail_qe)
     text = json.dumps(doc, indent=2, allow_nan=False)
     with args.output.open('x') as out:
         out.write(text+'\n')
     label = 'All stars' if doc['complete'] else 'Partial star contribution'
     print(label, 'saved source', doc['source_eV'], 'eV, residual interval', doc['interval_eV'], 'eV')
     print('Change between cutoffs', doc['change_eV'], 'eV')
+    if 'band_tail' in doc:
+        data = doc['band_tail']
+        print(label, 'including empty-band tail', data['interval_eV'], 'eV, edge', data['evidence'])
     if args.sweep is not None:
         data = doc['sweep']
         for left, right, span in zip(data['cutoffs_Ry'], data['cutoffs_Ry'][1:], data['range_change_eV']):

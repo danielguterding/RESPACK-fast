@@ -1,0 +1,210 @@
+# How much more screening can additional bands produce?
+
+Add a band-tail test to a [matrix-free dielectric probe](README-probe-eps.md).
+Start from a completed `scan_bands.py` checkpoint. Retain its wave functions,
+Fermi level, exclusion rule and integration settings. The test allows a
+larger response sphere **and** any number of further orthonormal empty
+states in the same one-particle basis. It works for a single charge,
+neutral contrast or Hermitian Wannier density matrix. It needs no
+eigenvectors of the remaining states.
+
+## Run
+
+Pass either an assumed lower edge or a list of independent
+[QE point checks](README-qe-count.md). Give **absolute energies in Ry**
+on the QE scale. For example, with a saved inverse at 8 Ry, a target
+at 12 Ry and an assumed lower edge of 2.5 Ry, use
+
+```bash
+probe_eps_gpu.py scan/b800 more.json --mesh 3 3 3 --cutoff 12 \
+    --orbital 1 --gcr 3 --iterations 3 --tail-edge-ry 2.5
+```
+
+A numerical residual on the last computed band alone cannot supply
+this lower edge. To check the edges from the wave functions and
+the Hamiltonian, use the unmodified `qe_nc_beta --hamiltonian`
+export and the `qe_band_count.py check` directories for all points.
+For instance, on the four-point silicon example with 20 input bands
+and a 14-band scan, run
+
+```bash
+probe_eps_gpu.py scan/b14 all.json --mesh 3 3 3 --all-products \
+    --orbital 1 --tail-qe nc --tail-audit audit/k1 audit/k2 audit/k3 audit/k4
+```
+
+The point reports must match the full `dir-wfn` table linked from
+the scan, its projection files and the QE export. For a shorter scan
+the program replays a successful integer cut test at every point.
+For a scan using all input columns it uses the checked floor of the
+last complement directly. That last test only concerns the complement
+of the retained columns. It need not resolve an energy gap at the cut.
+
+When the scan used an external velocity table, include `--tail-qe nc`
+for any test involving the optical point, even with an assumed edge.
+The program forms the velocity **source vectors** with the same atomic
+phases, derivatives, time reversal and Cartesian rotations as
+[the table generator](README-velocity.md). It checks their retained
+matrix elements against the velocity file. A table for a truncated
+set alone does not determine the missing velocity norm. Kinetic-only
+scans use just the kinetic operator. A finite star can be tested
+separately with `--q`, which gives a partial contribution.
+
+The probe uses one CuPy device or the NumPy reference with `--numpy`.
+The extra projection works on the last target trials and reuses their
+final pair of dielectric applications. It keeps an occupied source
+table of `occupied * field_batch * final_wave_count` complex doubles,
+plus the occupied states, optical vectors if present, field grids
+and temporary products. With `--final-batch 0` the entire retained
+frame is reused across each compatible group of vertices. A positive
+value streams that many retained bands at a time for each tile.
+`--batch` limits the initial FFTs. `--field-batch` controls the
+additional source storage. See the [probe memory settings](README-probe-eps.md#tiling-the-dielectric-action).
+
+## Reading the result
+
+- The top-level `interval_eV` and `change_eV` refer to the **finite**
+  retained sum. The numerical tolerance `--goal-mev` and exit code
+  concern its residuals.
+- `band_tail.interval_eV` includes both cutoff and further band
+  effects. `band_tail.change_eV` gives the change from the original
+  finite response including its residual interval. The test also
+  includes the new bare density support with `--extend-density`.
+- `band_tail.evidence` distinguishes a user assumption from matched
+  point reports. Check the per-point energies and `min_gap_Ha`.
+  Each direction reports the two strengths, the chosen dimensionless
+  trial multipliers and the interval contributions before adding
+  the bare interaction. The tail refers to the target cutoff only,
+  even when the finite calculation uses `--sweep`.
+
+All inequalities below are exact under the stated hypotheses. This
+implementation evaluates numerical FFTs, norms, actions and integrals.
+It does not enclose all rounding errors. It freezes the retained
+response and requires the extra normalized weights to obey the disk
+below, for example by exact static integration. Changes to the low
+bands, Wannier functions, charge density, mesh, underlying plane-wave
+basis or interaction model need independent tests.
+
+## Two residuals and the omitted transitions
+
+Write $A$ for the retained dielectric on the target sphere, with
+$\operatorname{Re} A=(A+A^\dagger)/2\succeq aI$ and $a>0$, as
+checked in [the finite calculation](README-probe-eps.md).
+Suppose the additional response is $C^\dagger D C$ with
+$\operatorname{Re}D^{-1}\succeq I$. For a charge $x$ and arbitrary
+trial solutions $y,z$, put
+$$
+ r=x-Ay,\qquad s=x-A^\dagger z,\qquad
+ b=\operatorname{Re}(x^\dagger y+z^\dagger r).
+$$
+If $E_\pm\ge\|C(y\pm z)/2\|^2$, the real part of
+$x^\dagger(A+C^\dagger DC)^{-1}x$ belongs to
+$$
+ \left[b-\frac{\|r-s\|^2}{4a}-E_+,\quad
+       b+\frac{\|r+s\|^2}{4a}+E_-\right].
+$$
+
+Indeed the augmented operator
+$$
+ L\begin{pmatrix}A&C^\dagger\\-C&D^{-1}\end{pmatrix}L,\qquad
+ L=\operatorname{diag}(a^{-1/2}I,I)
+$$
+has Hermitian part at least $I$. Its inverse $W$ satisfies
+$\|2W-I\|\le1$ by congruence with $W$. Apply the two-residual
+estimate with right hand side $L(x,0)$ and trial columns
+$L^{-1}(y,0),L^{-1}(z,0)$. Elimination gives the desired contraction
+and residuals $(r/\sqrt a,Cy)$ and $(s/\sqrt a,-Cz)$. Bounding half
+the product of their norms by one quarter of their squared norms
+and completing the two squares gives the interval.
+
+Both endpoints remain valid independently after replacing $y,z$
+by $ty,tz$ for any real $t$, and $E_\pm$ by $t^2 E_\pm$. With
+$u=\operatorname{Re} x^\dagger(y+z)$ and $v=\|x\|^2/a$, the lower
+quadratic starts at zero with slope $u$. The upper one starts at
+$v$ with slope $u-2v+\operatorname{Re}x^\dagger(r+s)/a$.
+The values above at one determine the remaining coefficients.
+Check zero, one and a useful stationary point clipped to $[0,2]$.
+This captures part of the feedback of additional bands without
+another response application. Subtract $\|x\|^2$ before applying
+the usual outer scales and adding the bare interaction.
+
+## Projecting the fields without the missing states
+
+Use Hartree in this section. Fix an initial state $i,k$ with final
+momentum $l=k+q$. Suppose the added states at $l$ are orthonormal,
+orthogonal to **all** stored columns and have energies at least
+$\mu_l$, above the Fermi level. Put
+$$
+ f=\mu_l-e_{ik}>0,\qquad d=\min_l\mu_l-\max_k e_{ik}>0 .
+$$
+No ordering of the omitted bands across vertices is needed.
+Write the normalized additional weight as
+$w=\int(\Delta-i\eta)^{-1}d\nu$, where $\nu$ is the nonnegative
+vertex measure of the clipped tetrahedra, possibly further
+reduced by exclusions. Cauchy–Schwarz gives
+$$
+ |w|^2\le\operatorname{Re}(w)\int\frac{d\nu}{\Delta}
+ \le\operatorname{Re}(w)\left(\frac{2}{5 f}+\frac{3}{5 d}\right).
+$$
+For the last inequality, drop the clipping. The selected barycentric
+coordinate $s$ has density $12s(1-s)^2$ after vertex weighting.
+Use $\Delta\ge sf+(1-s)d$, convexity of the reciprocal and
+$\mathbb E s=2/5$. Let $\alpha$ denote this diameter bound.
+Put $w/\alpha$ on the diagonal of $D$, omitting zero weights,
+and include the factor $\sqrt{16\pi\alpha/(\Omega N_k)}$ in the
+corresponding row of $C$ for the scalar static sum.
+
+For either field $(y\pm z)/2$ form the body source $b$ by multiplying
+the initial orbital by the field in real space and transforming it
+to the final momentum frame. Use the same phases, reciprocal shifts
+and Fourier grid as the retained action. At the optical point also
+form $v$, the velocity source times the head amplitude divided by
+$f$. Off the optical point use $v=0$. Remove arbitrary linear
+combinations of retained states from $b$ and $v$. The code applies
+$I-ZZ^\dagger$ once per panel of columns $Z$, including the occupied
+states absent from the transition sum. No orthogonality assumption
+on these panels enters the inequality.
+
+For added states $u_j$ of gap $g_j$, put
+$P=\sum_j(f/g_j) u_j u_j^\dagger$. Then $0\preceq P\preceq I$.
+Bessel's inequality bounds the squared sum of the desired amplitudes
+by $\|b+Pv\|^2$. The maximum over all positive contractions has a
+closed form. Indeed $P^2\preceq P$ gives
+$$
+ \|b+Pv\|^2\le\|b\|^2+
+ \operatorname{tr}\big[P((b+v)(b+v)^\dagger-bb^\dagger)\big].
+$$
+The projector onto the positive eigenspace attains equality. The
+matrix in parentheses has at most one positive eigenvalue. Its
+positive part has trace
+$$
+ \frac{t+\sqrt{t^2+4(\|b\|^2\|v\|^2-|b^\dagger v|^2)}}2,\qquad
+ t=\|v\|^2+2\operatorname{Re} b^\dagger v .
+$$
+This retains interference between optical and regular terms.
+Multiply by the squared row scale and sum over all initial
+states and vertices to obtain each $E_\pm$.
+
+## Verification
+
+Run the following command with the CPU build or add `--cupy` to
+test device projections. The optional silicon case needs an
+installed QE executable, an existing local silicon pseudopotential
+and the matching [exporter](README-qe-extend.md). No example
+downloads input files.
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+python3 local-tools/test_band_tail.py --program build/cpu/src/chiqw/calc_chiqw
+python3 local-tools/test_band_tail.py --program build/cpu/src/chiqw/calc_chiqw \
+    --pw /path/to/pw.x --pseudo /path/to/Si.pz-vbc.UPF --exporter /path/to/qe_nc_beta
+```
+
+Tests cover complex nonnormal responses, both optimized scales,
+dependent deflation columns, time reversal, translated permutations,
+panelled projection and larger dense scans. The optional case retains
+first 14 and then 20 QE-based columns. For each cut it explicitly
+diagonalizes the compressed Hamiltonian and runs an independent
+screening calculation with 169 bands, the largest common count in
+this example. The example uses a fixed synthetic linear combination
+of Bloch columns. It tests the interval within each run. Its orbital
+is gauge dependent and its interaction can differ between QE builds.

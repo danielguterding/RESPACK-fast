@@ -23,6 +23,9 @@ additional transitions. To [generate more empty states](README-qe-extend.md)
 at fixed potential use the optional norm-conserving QE solver.
 To check a computed prefix for missing lower states, [count the
 levels](README-qe-count.md) using the same potential export.
+The [empty-band tail test](README-band-tail.md) uses these levels to
+bound both directions of the change in a charge interaction, including
+a simultaneous increase in the dielectric cutoff.
 To bound how far later bands can reverse a
 measured decrease, [check passivity](README-w4-gpu.md#can-more-bands-undo-a-decrease)
 on the final inverse. For [small Fermi-level changes](README-band-scan.md#changing-the-fermi-level),

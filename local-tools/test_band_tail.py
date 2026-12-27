@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Joint dielectric cutoff and empty-band checks against dense RESPACK scans."""
+import argparse
+import os
+from pathlib import Path
+import shlex
+import struct
+import tempfile
+
+import numpy as np
+
+from test_chiqw_bands import fixture, record, scan, w4
+from test_probe_eps_gpu import fractional
+from test_screening_chain import wannier
+from test_qe_velocity import rejected
+from band_tail import coherent, deflate, extrema
+from calc_w4_gpu import host
+import probe_eps_gpu as probe
+
+
+def algebra(xp):
+    rng = np.random.default_rng(74661)
+
+    def z(*shape):
+        return rng.standard_normal(shape)+1j*rng.standard_normal(shape)
+
+    for k in range(80):
+        b, v = z(2, 9)
+        if k % 3 == 0:
+            v = np.exp(1j*rng.random())*b
+        h = np.outer(b+v, (b+v).conj())-np.outer(b, b.conj())
+        _, u = np.linalg.eigh(h)
+        p = u[:, -1]
+        optimum = max(np.linalg.norm(b)**2, np.linalg.norm(b+p*np.vdot(p, v))**2)
+        q = coherent(xp.asarray(b[None]), xp.asarray(v[None]), xp)
+        np.testing.assert_allclose(float(q[0]), optimum, rtol=1.e-13, atol=1.e-12)
+        # Dependent, non-normalized and even inaccurate deflation vectors.
+        frames = z(8, 24)/9
+        frames[4] = frames[0]
+        src = z(3, 24)
+        trial = xp.asarray(src.copy())
+        deflate(trial, frames, 3, -1, xp)
+        exact = src.T-frames.conj().T@np.linalg.lstsq(frames.conj().T, src.T, rcond=1.e-11)[0]
+        assert np.all(np.linalg.norm(exact, axis=0) <= np.linalg.norm(host(xp, trial), axis=1)+1.e-13)
+        # Nonnormal dielectric with a partially active, complex increment.
+        a = z(5, 9)
+        d = z(9, 9)
+        a = .35*np.eye(9)+a.conj().T@a+.5j*(d+d.conj().T)
+        c = z(6, 9)
+        diag = (1+np.exp(2j*np.pi*rng.random(6)))*rng.random(6)/2
+        diag[k % 6] = 0.
+        x = z(9, 3)
+        f = np.linalg.solve(a, x)
+        g = np.linalg.solve(a.conj().T, x)
+        t = 10.**rng.uniform(-8., .5)
+        y, h = f+t*z(9, 3), g+t*z(9, 3)
+        yz = np.column_stack((y, h))
+        av = np.column_stack((a@y, a.conj().T@h))
+        strength = np.stack([np.linalg.norm(c@(y+s*h)/2, axis=0)**2 for s in [1, -1]])
+        span, mul = extrema(xp.asarray(x), xp.asarray(yz), xp.asarray(av), .35, strength, xp)
+        assert np.all((0 <= mul) & (mul <= 2))
+        for mat in [a, a+c.conj().T@(diag[:, None]*c)]:
+            true = np.sum(x.conj()*(np.linalg.solve(mat, x)-x), axis=0).real
+            assert np.all(span[0] <= true+1.e-11) and np.all(true <= span[1]+1.e-11)
+        # Direct evaluation of each chosen scale.
+        for j, sign in enumerate([-1., 1.]):
+            tv = np.tile(mul[j], 2)
+            stat, _ = probe.forms(x, yz*tv, av*tv, .35, np)
+            mid, _, r, s = stat
+            value = mid+sign*((r*r+s*s)/(4*.35)+strength[j]*mul[j]**2)
+            np.testing.assert_allclose(span[j], value, atol=1.e-11, rtol=1.e-12)
+    print('Tail algebra checks passed', flush=True)
+
+
+def check(doc, values, evidence, label):
+    data = doc['band_tail']
+    lo, hi = data['interval_eV']
+    assert data['evidence'] == evidence and doc['complete']
+    assert all(lo-1.e-10 <= v <= hi+1.e-10 for v in values), (lo, values, hi)
+    dlo, dhi = data['change_eV']
+    assert all(dlo-1.e-10 <= v-doc['source_eV'] <= dhi+1.e-10 for v in values)
+    print(f'{label} [{lo:.12g}, {hi:.12g}] eV contains {values}', flush=True)
+
+
+def synthetic(work, args, xp):
+    sample = work/'source'
+    fixture(sample)
+    wannier(sample)
+    fractional(sample)
+    template = (sample/'input.in').read_text()
+    for folder, text, n in [('small', template.replace('2.71', '1.64'), [8]),
+                            ('large', template, [8, 9, 10])]:
+        scan.run(sample, text, args.program, args.launcher, work/folder, n)
+    src = work/'small/b8'
+    ref = [w4.run(work/f'large/b{n}', [3]*3, selection='1-2', xp=np)['W'].real for n in (8, 9, 10)]
+    for contrast, step, it in [(None, 0, 3), (2, 3, 2)]:
+        def form(y):
+            if contrast is None:
+                return y[0, 0, 0, 0]
+            return .5*(y[0, 0, 0, 0]+y[1, 1, 1, 1]-y[0, 0, 1, 1]-y[1, 1, 0, 0])
+        doc = probe.run(src, [3]*3, 2.71, args.weights, orbital=1, contrast=contrast, iterations=it,
+                        goal_meV=1.e-8, batch=3, field_batch=3, gcr=it, final_batch=step,
+                        dielectric_columns=4, tail_edge_ry=1.6, xp=xp)
+        check(doc, [form(y) for y in ref], 'assumed', f'SYNTHETIC_{contrast}')
+        assert doc['band_tail']['optical_velocity'] == 'kinetic'
+    # A finite star, complete product space and a nonzero added bare interaction.
+    options = dict(q=2, all_products=True, extend_density=True, tail_edge_ry=1.6,
+                   iterations=0, batch=3, field_batch=2, xp=xp)
+    doc = probe.run(src, [3]*3, None, args.weights, **options)
+    t = doc['band_tail']
+    assert not doc['complete'] and doc['additional_bare_eV'] > 0 and t['optical_velocity'] is None
+    assert t['interval_eV'][0] <= doc['interval_eV'][0]+1.e-11
+    assert t['interval_eV'][1] >= doc['interval_eV'][1]-1.e-11
+    rejected(lambda: probe.run(src, [3]*3, 2.71, args.weights, tail_edge_ry=-1., xp=xp), 'separated')
+    rejected(lambda: probe.run(src, [3]*3, 2.71, args.weights, tail_audit=[], xp=xp), 'tail-qe')
+
+
+def compressed(root, base, n, template, args):
+    """Keep the first n columns and diagonalize each exact complement on CPU."""
+    from nc_operator import Hamiltonian, point, potential
+    from qe_extend_bands import Source
+    from qe_velocity import run as velocity
+    src = Source(base, root)
+    high = root/f'ceiling{n}'
+    wave = high/'dir-wfn'
+    wave.mkdir(parents=True)
+    (high/'dir-wan').symlink_to(base/'dir-wan')
+    for name in src.fields:
+        (wave/name).symlink_to(src.wave/name)
+    m = int(src.sizes.min())
+    local = potential(root, src.nk, src.cell)
+    levels = []
+    with (wave/'dat.wfn').open('xb') as f:
+        record(f, struct.pack('<i', 1))
+        for k in range(1, src.nk+1):
+            g, x = src.states(k)
+            p = point(root, k, src.q[k-1], g, src.cell, local.shape, src.nk)
+            op = Hamiltonian(p, local, np, 8)
+            q = np.linalg.qr(x[:n].T, mode='complete')[0][:, n:]
+            h = op(q.T).T/2
+            e, v = np.linalg.eigh(q.conj().T@h)
+            u = q@v[:, :m-n]
+            assert np.max(abs(x[:n].conj()@u)) < 1.e-12
+            levels.extend(src.energy[k-1, :n])
+            levels.extend(e[:m-n])
+            for row in np.vstack((x[:n], u.T)):
+                record(f, row.astype('<c16').tobytes())
+    np.savetxt(wave/'dat.eigenvalue', levels, header=str(m), comments='')
+    vel = root/f'ceiling-vel{n}'
+    velocity(high, root, vel, [3]*3, 4)
+    os.environ['RESPACK_VELOCITY_FILE'] = str(vel/'velocity.bin')
+    dest = root/f'ceiling-scan{n}'
+    scan.run(high, template, args.program, args.launcher, dest, [m])
+    del os.environ['RESPACK_VELOCITY_FILE']
+    value = w4.run(dest/f'b{m}', [3]*3, selection='1', xp=np)['W'][0, 0, 0, 0].real
+    print('SI_COMPLEMENT', n, m, value)
+    return value
+
+
+def silicon(root, args, xp):
+    from test_qe_band_count import silicon as counts
+    from qe_extend_bands import Source
+    counts(root, args, xp)
+    final = root/'extended-20'
+    src = Source(final, root)
+    os.environ['RESPACK_VELOCITY_FILE'] = str(root/'velocity-20/velocity.bin')
+    template = ('&param_chiqw\n flg_cRPA=1\n Ecut_for_eps=2.71\n Num_freq_grid=1\n'
+                ' shift_ef=0.25\n flg_fast=1\n fast_mem_mb=32.0\n fast_gemm_sp=0\n'
+                ' fast_fft_sp=0\n fast_wfn_sp=0\n flg_gpu=0\n/\n')
+    scan.run(final, template, args.program, args.launcher, root/'scan', [14, 20])
+    del os.environ['RESPACK_VELOCITY_FILE']
+    path = root/'scan/b14'
+    stars, den, _ = w4.geometry(path, np.array([3]*3))
+    with (final/'dir-wan/dat.wan').open('xb') as f:
+        record(f, struct.pack('<i', 1))
+        for k, star in enumerate(stars, 1):
+            g, x = src.states(k)
+            for m in star.members:
+                col = (.6*x[2]+.8*x[3])*m.phase(g, den)
+                if m.reversal == -1:
+                    col = col.conj()
+                record(f, col[w4.sorted_rows(m.positive(g))].astype('<c16').tobytes())
+    parts = [root/f'k{k}' for k in (3, 2, 4, 1)]
+    values = [w4.run(root/f'scan/b{n}', [3]*3, selection='1', xp=np)['W'][0, 0, 0, 0].real
+              for n in (14, 20)]
+    for n in [14, 20]:
+        here = root/f'scan/b{n}'
+        doc = probe.run(here, [3]*3, 2.71, args.weights, iterations=0, tail_audit=parts, tail_qe=root,
+                        batch=3, field_batch=2, final_batch=7 if n == 14 else 0, xp=xp)
+        t = doc['band_tail']
+        ref = list(values if n == 14 else values[1:])
+        ref.append(compressed(root, final, n, template, args))
+        check(doc, ref, 'QE point reports', f'SILICON_{n}')
+        assert t['optical_velocity'] == 'nonlocal' and t['max_nonlocal_error'] < 1.e-10
+        floor = min(row['edge_Ry'] for row in t['points'])
+        assert (1.57 < floor < 1.58) if n == 14 else floor == 2.
+        print('Velocity projection error', t['max_nonlocal_error'])
+    rejected(lambda: probe.run(path, [3]*3, 2.71, args.weights, tail_edge_ry=1., xp=xp), 'tail-qe')
+    rejected(lambda: probe.run(path, [3]*3, 2.71, args.weights, tail_audit=parts[:-1], tail_qe=root,
+                               xp=xp), 'every representative')
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('--program', type=Path, default=Path('build/cpu/src/chiqw/calc_chiqw'))
+    cli.add_argument('--weights', type=Path)
+    cli.add_argument('--launcher', default='mpiexec -np 2 --bind-to none')
+    cli.add_argument('--cupy', action='store_true')
+    for key in ('pw', 'pseudo', 'exporter'):
+        cli.add_argument('--'+key, type=Path)
+    args = cli.parse_args()
+    args.launcher = shlex.split(args.launcher)
+    args.weights = (args.weights or args.program.with_name('calc_chiqw_weights')).resolve(strict=True)
+    opt = [args.pw, args.pseudo, args.exporter]
+    if any(opt) and not all(opt):
+        cli.error('Use --pw, --pseudo and --exporter together')
+    if args.cupy:
+        import cupy as xp
+    else:
+        xp = np
+    for key in list(os.environ):
+        if key.startswith('RESPACK_'):
+            del os.environ[key]
+    algebra(xp)
+    with tempfile.TemporaryDirectory() as work:
+        synthetic(Path(work).resolve(), args, xp)
+    if all(opt):
+        with tempfile.TemporaryDirectory() as work:
+            silicon(Path(work).resolve(), args, xp)
+    print('Joint empty-band tail checks passed', xp.__name__)
+
+
+if __name__ == '__main__':
+    main()
