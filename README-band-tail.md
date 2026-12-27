@@ -4,7 +4,8 @@ Add a band-tail test to a [matrix-free dielectric probe](README-probe-eps.md).
 Start from a completed `scan_bands.py` checkpoint. Retain its wave functions,
 Fermi level, exclusion rule and integration settings. The test allows a
 larger response sphere **and** any number of further orthonormal empty
-states in the same one-particle basis. It works for a single charge,
+states in the same one-particle basis. With checked QE states, [one shifted inverse moment](#using-one-shifted-inverse-moment)
+can further tighten the estimate. The test works for a single charge,
 neutral contrast or Hermitian Wannier density matrix. It needs no
 eigenvectors of the remaining states.
 
@@ -183,6 +184,106 @@ $$
 This retains interference between optical and regular terms.
 Multiply by the squared row scale and sum over all initial
 states and vertices to obtain each $E_\pm$.
+
+## Using one shifted inverse moment
+
+Add `--tail-steps 8` to a run with `--tail-qe` and `--tail-audit`
+to use more information than the omitted projection mass. This
+option **narrows the class of extensions**. The new states must be
+eigenvectors of the same QE Hamiltonian compressed to the complement
+of the retained columns. Use any common number of additions and any
+label matching across points. The phase-expanded QE projectors must
+match the point audits byte for byte, so use the same backend.
+
+The [optional calculation](util/band_moment.py) applies the QE
+Hamiltonian on one representative at a time. It keeps both the
+retained band frame or a panel of it and the nonlocal projector
+matrix. The additional trial and residual storage grows with
+`field_batch` and `batch`. Start with one field and a small FFT batch.
+These steps are independent of the GCR iterations for the dielectric.
+A trial that stalls or encounters nonpositive curvature is still
+tested with a fresh residual. For every initial band and field the
+program keeps the cheaper of the two diameter bounds, so the result
+cannot be worse than projection alone in exact arithmetic.
+
+### Why a single shifted form suffices
+
+For one selected vertex let the actual gap to an omitted eigenstate
+be $g\ge f\ge d$. The diameter in the disk argument is at most
+$$
+ \int_0^1\frac{12s(1-s)^2}{sg+(1-s)d}\,ds
+ =\frac{F(z)}d,\qquad z=\frac{2d}{g+d},\qquad
+ F(z)=\int_0^1 12s(1-s)^2\frac{z}{2s+(1-2s)z}\,ds .
+$$
+A positive upper rule $\widehat F$ uses 16 equal panels in $s$, each
+with its left endpoint and one interior node. In local coordinates
+with moments $m_0,m_1,m_2$ of the density, put the interior weight
+$m_1^2/m_2$ at $m_2/m_1$. Put the remaining mass at the left endpoint.
+These rational weights integrate degree two exactly. The reciprocal
+as a function of $s$ has a nonpositive third derivative. Interpolation
+at the left endpoint and twice at the interior node bounds it above
+because the error contains the factor $s_{\rm local}(s_{\rm local}
+-m_2/m_1)^2$.
+
+The shift $d$ makes $\widehat F$ increasing and concave on $0<z\le1$.
+Indeed the second derivative of an integrand without its density is
+$$
+ -\frac{4s(1-2s)}{(2s+(1-2s)z)^3}.
+$$
+The cubic denominator is at most one for $s\le1/2$ and at least one
+for $s\ge1/2$. Consequently this derivative is at most $-4s(1-2s)$
+on both halves. Its upper bound sums to zero by the two exact moments
+$2/5$ and $1/5$. Use the right limit at zero. For any source $b$,
+write $Q$ for orthogonal projection off the retained columns and
+$G=Q(H-e)Q$ on its range, in Hartree. Given upper bounds
+$$
+ M\ge\|Qb\|^2,\qquad I\ge\langle Qb,(G+d)^{-1}Qb\rangle,
+$$
+the total weighted squared amplitude is bounded by
+$$
+ \frac Md\,\widehat F\left(\min(1,2dI/M)\right)
+$$
+with value zero at zero mass. Apply Jensen's inequality to the
+entire spectral measure and use positivity to drop any unwanted
+states. The perspective on the right is nondecreasing in both
+arguments by concavity, nonnegativity at zero and monotonicity.
+The code uses $M=\|b\|^2$ after removing retained combinations.
+
+### Testing the proposed solves
+
+For shift $\sigma=d$ or $0$ set $B=G+\sigma$ and $L=f+\sigma$.
+Use unprojected, diagonally preconditioned CG only to suggest a
+column $w$. Set $y=(I-ZZ^\dagger)w$ with **all** retained columns
+$Z$ and use a fresh residual $r=b-(H-e+\sigma)y$. Let
+$\epsilon=\gamma\|w\|$ where
+$\|Z^\dagger Z-I\|\le\gamma=2^{-16}$. Then
+$\|(I-Q)y\|\le\epsilon$. The point audit also gives a bound
+$\rho$ on $\|QH(I-Q)\|$. For $N$ retained columns with individual
+residuals bounded by $\eta$ Ry, use
+$\rho=(\eta/2)\sqrt{N/(1-\gamma)}$ since $QHZ=Q(HZ-ZE)$.
+
+The actual compressed residual of $Qy$ is
+$r_Q=Qr+QH(I-Q)y$ and has norm at most
+$\delta=\|r\|+\rho\epsilon$. Completing the square gives
+$$
+ \begin{aligned}
+ \langle Qb,B^{-1}Qb\rangle &=
+ \operatorname{Re}\langle Qy,Qb+r_Q\rangle
+ +\langle r_Q,B^{-1}r_Q\rangle\\
+ &\le\operatorname{Re}\langle y,b+r\rangle+
+ \epsilon(\|b+r\|+\rho\|y\|)+\delta^2/L .
+ \end{aligned}
+$$
+This is the required upper moment for $\sigma=d$.
+
+At the optical point first do the unshifted solve for the velocity
+source $v_0$ before head weighting. Its trial $y_v$ obeys
+$\|G^{-1}Qv_0-Qy_v\|\le\delta_v/f$. For head amplitude $p$, apply
+the shifted calculation to the combined source $b+p y_v$. If the
+result is $J$, replace it by
+$(\sqrt J+\sqrt\alpha\,|p|\delta_v/f)^2$ using the uniform diameter
+$\alpha$ and the triangle inequality. This retains the joint
+amplitude even as the denominators change from band to band.
 
 ## Verification
 

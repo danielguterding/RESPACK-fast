@@ -40,7 +40,8 @@ def checked_floors(model, folder, parts):
             require(replay(2*src.energy[k-1], edge, doc['frame']['radius_ticks'], n, upper) <= cost,
                     'Failed complement threshold')
             edge = upper/SCALE
-        rows[k] = dict(point=k, point_sha256=sha, edge_Ry=edge, audit_bands=src.n)
+        rows[k] = dict(point=k, point_sha256=sha, edge_Ry=edge, audit_bands=src.n,
+                       projector_sha256=doc['projector_sha256'], radius_ticks=doc['frame']['radius_ticks'])
     return [rows[k] for k in range(1, src.nk+1)]
 
 
@@ -137,7 +138,10 @@ def extrema(x, yz, action, floor, strength, xp=np):
 class BandTail:
     """Conditional upper and lower bounds for the larger-sphere contraction."""
 
-    def __init__(self, model, ids, edge, audit, projectors):
+    def __init__(self, model, ids, edge, audit, projectors, steps=0):
+        require(type(steps) is int and steps >= 0 and (not steps or audit is not None),
+                'Shifted solves require positive --tail-steps and --tail-audit')
+        self.steps = steps
         require((edge is None) != (audit is None), 'Use a single source of complement energies')
         gamma = any(len(model.stars[i].blocks) == 3 for i in ids)
         need_velocity = bool(gamma and model.velocity)
@@ -147,12 +151,14 @@ class BandTail:
         self.projectors = None
         self.velocity_error = 0.
         self.fingerprints = {}
-        if need_velocity:
+        if need_velocity or steps:
             from qe_velocity import atoms
             self.q = points(model.path)
             self.projectors = atoms(projectors/'atoms.bin', len(self.q),
                                     np.loadtxt(model.path/'dir-wfn/dat.lattice'))
             names = ['atoms.bin']+[f'beta{k}.bin' for k in range(1, len(self.q)+1)]
+            if steps:
+                names += ['potential.bin']+[f'action{k}.bin' for k in range(1, len(self.q)+1)]
             self.fingerprints = {name: digest(projectors/name) for name in names}
         if audit is not None:
             self.records = checked_floors(model, projectors, audit)
@@ -167,7 +173,7 @@ class BandTail:
                 'Need empty final states separated from every occupied band')
         self.velocity = 'nonlocal' if need_velocity else 'kinetic' if gamma else None
 
-    def optical(self, op, k, axis, a, initial):
+    def optical(self, op, k, axis, a, initial, resident):
         """Velocity in the final frame. Verify its retained nonlocal matrix elements."""
         xp, m = op.xp, op.model
         i = m.ids[k]
@@ -184,7 +190,8 @@ class BandTail:
             nl = nl.conj()
         step = op.final_batch or m.n
         for start in range(m.skip, m.n, step):
-            panel = device_rows(states[start:start+step], sign, xp)
+            panel = (resident[start:start+step] if resident is not None
+                     else device_rows(states[start:start+step], sign, xp))
             kin = host(xp, (kinetic.conj()@panel.T).conj())
             expected = m.correction(k, axis, kin, start)
             got = host(xp, (nl.conj()@panel.T).conj())
@@ -200,12 +207,18 @@ class BandTail:
         n = yz.shape[1]//2
         fields = .5*xp.hstack((yz[:, :n]+yz[:, n:], yz[:, :n]-yz[:, n:]))
         pot = normalized_fft(fields.T*xp.asarray(op.invg), op.idx, op.shape, xp)
-        total = xp.zeros(2*n, dtype=xp.float64)
+        total = xp.zeros((2, 2*n), dtype=xp.float64)
+        solver, last_j = None, None
         step = op.final_batch or m.n
         for group in op.groups:
             target = op.dest[group[0]]
             j = m.ids[target]
             gv, states = m.states[j]
+            if self.steps and j != last_j:
+                from band_moment import Shifted
+                del solver
+                solver = Shifted(self, m, j, xp, op.batch)
+                last_j = j
             sign = m.members[target].reversal
             resident = device_rows(states, sign, xp) if step >= m.n else None
             for k in group:
@@ -222,11 +235,14 @@ class BandTail:
                 # Convexity of the inverse gap, using this vertex and
                 # the global gap at the three remaining vertices.
                 diameter = xp.asarray(.4/local+.6/self.gaps)
-                velocity = None
+                velocity, optical = None, None
+                initial = m.energy[i, :m.occ]
                 if op.gamma:
                     require(k == l, 'Wrong optical vertex')
-                    velocity = self.optical(op, k, axis, a, occ)
+                    velocity = self.optical(op, k, axis, a, occ, resident)
                     deflate(velocity, states, step, sign, xp, resident)
+                    if solver is not None:
+                        optical = solver.optical(velocity, initial, local, sign, step, resident)
                     velocity /= xp.asarray(local[:, None])
                 # Assemble all occupied rows of one field tile before
                 # uploading a panel. Only the FFT uses the smaller batch.
@@ -244,17 +260,25 @@ class BandTail:
                         src[:, sl] = (rhs[:, ib]*pb.conj()/prod(op.shape)).reshape(count, len(left), -1)
                         del rhs, left
                     deflate(src.reshape(-1, len(gv)), states, step, sign, xp, resident)
-                    head = None if velocity is None else fields[op.zero, take, None, None]*velocity[None]
-                    total[take] += coherent(src, head, xp)@diameter
-                    del src, head
-                del occ, velocity
+                    amps = None if velocity is None else fields[op.zero, take]
+                    head = None if velocity is None else amps[:, None, None]*velocity[None]
+                    mass = coherent(src, head, xp)*diameter
+                    del head
+                    total[0, take] += mass.sum(axis=1)
+                    if solver is not None:
+                        weighted = solver.estimate(src, amps, optical, initial, local, self.gaps,
+                                                   diameter, sign, step, resident)
+                        mass = xp.minimum(mass, weighted)
+                    total[1, take] += mass.sum(axis=1)
+                    del src
+                del occ, velocity, optical
             del resident
-        return (16*np.pi/(m.volume*len(m.zone)))*host(xp, total).reshape(2, n)
+        return (16*np.pi/(m.volume*len(m.zone)))*host(xp, total).reshape(2, 2, n)
 
     def evaluate(self, op, axis, x, yz, action, floor, factors):
-        strength = self.measure(op, axis, yz)
+        projection, strength = self.measure(op, axis, yz)
         span, t = extrema(x, yz, action, floor, strength, op.xp)
-        return dict(field_strength=strength.tolist(), scales=t.tolist(),
+        return dict(field_strength=strength.tolist(), projection_strength=projection.tolist(), scales=t.tolist(),
                     contributions_eV=(span*factors).tolist(), interval_correction_eV=(span@factors).tolist())
 
     def report(self, blocks, bare, source_lo, source_hi):
@@ -264,7 +288,12 @@ class BandTail:
         for b in blocks:
             for d in b['directions']:
                 bounds += d['band_tail']['interval_correction_eV']
-        return dict(scope='Numerical, fixed frames and response. Orthonormal additions with exact static weights.',
+        extra = {}
+        scope = 'Numerical, fixed frames and response. Orthonormal additions with exact static weights.'
+        if self.steps:
+            scope = 'Numerical, fixed frames and response. Eigenstates of compressed QE with exact static weights.'
+            extra['moment_sha256'] = digest(Path(__file__).with_name('band_moment.py'))
+        return dict(**extra, scope=scope, tail_steps=self.steps,
                     code_sha256=digest(Path(__file__)), evidence=self.source, points=self.records,
                     optical_velocity=self.velocity, projector_sha256=self.fingerprints,
                     max_nonlocal_error=self.velocity_error, min_gap_Ha=float(self.gaps.min()),

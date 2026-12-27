@@ -73,6 +73,45 @@ def algebra(xp):
     print('Tail algebra checks passed', flush=True)
 
 
+def moments(xp):
+    """Check the shifted majorant, compression leak term and both solves."""
+    from band_moment import bound, integrate
+    rng = np.random.default_rng(43361)
+    x, w = np.polynomial.legendre.leggauss(180)
+    x = (1+x)/2
+    w *= 6*x*(1-x)**2
+    gaps = np.exp(rng.uniform(0., 4., size=(80, 65)))
+    d = .7+rng.random(80)
+    gaps *= d[:, None]
+    gaps[0] = d[0]
+    mass = rng.random(gaps.shape)
+    actual = np.sum(mass*sum(v/(q*gaps+(1-q)*d[:, None]) for q, v in zip(x, w)), axis=1)
+    first = np.sum(mass/(d[:, None]+gaps), axis=1)
+    total = mass.sum(axis=1)
+    a = host(xp, integrate(xp.asarray(total), xp.asarray(first), xp.asarray(d), xp))
+    b = host(xp, integrate(xp.asarray(total+.1), xp.asarray(first+.1), xp.asarray(d), xp))
+    assert np.all(a+1.e-11 >= actual) and np.all(a <= total/d+1.e-11) and np.all(b >= a-1.e-12)
+    assert abs(a[0]-actual[0]) < 1.e-11
+    for _ in range(35):
+        def z(*size):
+            return rng.normal(size=size)+1j*rng.normal(size=size)
+        mat = z(9, 9)
+        mat = .5*(mat+mat.conj().T)
+        mat[4:, 4:] = 2*np.eye(5)+mat[4:, 4:]@mat[4:, 4:]
+        coupling = np.linalg.norm(mat[4:, :4], 2)
+        source = z(3, 9)
+        exact = np.linalg.solve(mat[4:, 4:], source[:, 4:].T).T
+        form = np.sum(exact.conj()*source[:, 4:], axis=1).real
+        y = z(3, 9)*10.**rng.uniform(-8., .5)
+        y[:, 4:] += exact
+        leak = np.linalg.norm(y[:, :4], axis=1)
+        res = source-y@mat.T
+        top, size = bound(*(xp.asarray(t) for t in (source, y, res, leak)), coupling, 2., xp)
+        assert np.all(host(xp, top)+1.e-11 >= form)
+        assert np.all(host(xp, size)+1.e-11 >= np.linalg.norm(y[:, 4:]-exact, axis=1))
+    print('Shifted inverse checks passed', flush=True)
+
+
 def check(doc, values, evidence, label):
     data = doc['band_tail']
     lo, hi = data['interval_eV']
@@ -104,6 +143,8 @@ def synthetic(work, args, xp):
                         dielectric_columns=4, tail_edge_ry=1.6, xp=xp)
         check(doc, [form(y) for y in ref], 'assumed', f'SYNTHETIC_{contrast}')
         assert doc['band_tail']['optical_velocity'] == 'kinetic'
+    rejected(lambda: probe.run(src, [3]*3, 2.71, args.weights, tail_edge_ry=1.6, tail_steps=2, xp=xp),
+             'require positive')
     # A finite star, complete product space and a nonzero added bare interaction.
     options = dict(q=2, all_products=True, extend_density=True, tail_edge_ry=1.6,
                    iterations=0, batch=3, field_batch=2, xp=xp)
@@ -196,6 +237,11 @@ def silicon(root, args, xp):
         floor = min(row['edge_Ry'] for row in t['points'])
         assert (1.57 < floor < 1.58) if n == 14 else floor == 2.
         print('Velocity projection error', t['max_nonlocal_error'])
+        shifted = probe.run(here, [3]*3, 2.71, args.weights, iterations=0, tail_audit=parts, tail_qe=root,
+                            tail_steps=8, batch=3, field_batch=2, final_batch=7 if n == 14 else 0, xp=xp)
+        check(shifted, ref, 'QE point reports', f'SILICON_MOMENT_{n}')
+        left, right = shifted['band_tail']['interval_eV']
+        assert t['interval_eV'][0] < left <= right <= t['interval_eV'][1]+1.e-12
     rejected(lambda: probe.run(path, [3]*3, 2.71, args.weights, tail_edge_ry=1., xp=xp), 'tail-qe')
     rejected(lambda: probe.run(path, [3]*3, 2.71, args.weights, tail_audit=parts[:-1], tail_qe=root,
                                xp=xp), 'every representative')
@@ -223,6 +269,7 @@ def main():
         if key.startswith('RESPACK_'):
             del os.environ[key]
     algebra(xp)
+    moments(xp)
     with tempfile.TemporaryDirectory() as work:
         synthetic(Path(work).resolve(), args, xp)
     if all(opt):

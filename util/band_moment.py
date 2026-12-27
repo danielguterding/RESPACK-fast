@@ -1,0 +1,163 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""A shifted inverse moment on the orthogonal complement of a checked QE frame."""
+from fractions import Fraction
+from functools import lru_cache
+
+import numpy as np
+
+from calc_w4_gpu import require
+from nc_counts import GRAM, SCALE
+from nc_operator import Hamiltonian, point, potential
+from static_response import device_rows
+
+
+@lru_cache(maxsize=1)
+def upper_rule():
+    """Positive left Radau rules for the density 12*x*(1-x)^2, exact to degree two."""
+    step = Fraction(1, 16)
+    nodes = []
+    for j in range(16):
+        a = j*step
+        p = [a*(1-a)**2, (1-a)*(1-3*a), 3*a-2, 1]
+        m, s, q = (12*sum(c*step**(k+t+1)/(k+t+1) for t, c in enumerate(p)) for k in range(3))
+        require(0 < q/s < step and s*s < m*q, 'Nonpositive Radau data')
+        nodes.extend([(a, m-s*s/q), (a+q/s, s*s/q)])
+    require([sum(w*x**p for x, w in nodes) for p in range(3)] ==
+            [1, Fraction(2, 5), Fraction(1, 5)], 'Wrong tetrahedron quadrature')
+    return tuple(nodes)
+
+
+def integrate(mass, inverse, d, xp=np):
+    """Integrate the concave majorant using only mass and (G+d)^-1."""
+    y = xp.minimum(1., 2*d*inverse/xp.where(mass > 0., mass, 1.))
+    nodes = upper_rule()
+    f = xp.full_like(mass, float(nodes[0][1]))
+    for x, w in nodes[1:]:
+        f += float(w)*y/(float(2*x)*(1-y)+y)
+    return (mass/d)*f
+
+
+def inner(a, b, xp):
+    return xp.sum(a.conj()*b, axis=1).real
+
+
+def norm(a, xp):
+    return xp.sqrt(inner(a, a, xp))
+
+
+def proposal(source, action, inverse_diagonal, steps, xp):
+    """Independent preconditioned CG proposals, without any large occupied projection."""
+    y = xp.zeros_like(source)
+    r = source.copy()
+    p = r*inverse_diagonal
+    w = inner(p, r, xp)
+    active = w > 0.
+    threshold = w*1.e-24
+    for _ in range(steps):
+        h = action(p)
+        den = inner(p, h, xp)
+        active &= (den > 1.e-10*w) & (w > threshold)
+        alpha = xp.where(active, w, 0.)/xp.where(active, den, 1.)
+        y += alpha[:, None]*p
+        r -= alpha[:, None]*h
+        new = r*inverse_diagonal
+        fresh = inner(new, r, xp)
+        beta = xp.where(active, fresh, 0.)/xp.where(active, w, 1.)
+        p = xp.where(active[:, None], new+beta[:, None]*p, 0.)
+        w = fresh
+    return y
+
+
+def bound(source, trial, residual, leak, coupling, lower, xp=np):
+    """Return an upper quadratic form and a distance to the true compressed solution."""
+    defect = norm(residual, xp)+coupling*leak
+    form = inner(trial, source+residual, xp)
+    cost = leak*(norm(source+residual, xp)+coupling*norm(trial, xp))
+    top = form+cost+defect**2/lower
+    require(bool(xp.isfinite(top).all()) and float(top.min()) >= -1.e-13,
+            'Invalid shifted residual bound')
+    return xp.maximum(0., top), defect/lower
+
+
+class Shifted:
+    """One representative QE operator for many incoming states and charge fields."""
+
+    def __init__(self, tail, model, j, xp, batch):
+        from qe_band_count import projector_hash
+        rec = tail.records[j]
+        cell = np.loadtxt(model.path/'dir-wfn/dat.lattice')
+        local = potential(tail.folder, len(tail.q), cell)
+        g, self.states = model.states[j]
+        data = point(tail.folder, j+1, tail.q[j], g, cell, local.shape, len(tail.q))
+        self.op = Hamiltonian(data, local, xp, batch)
+        require(projector_hash(self.op) == rec['projector_sha256'],
+                'QE projector bytes differ from the point audit, use the same backend')
+        self.op.validate(data)
+        self.xp = xp
+        self.batch = batch
+        self.steps = tail.steps
+        self.gram = float(GRAM)
+        self.coupling = .5*rec['radius_ticks']/SCALE*np.sqrt(model.n/(1-self.gram))
+
+    def solve(self, src, e, lower, sign, step, resident):
+        """Apply a proposal filter and remeasure the equation in complex128.
+
+        Each source row may already have arbitrary retained components
+        removed. Both source and proposal are represented in the final
+        star member's frame before applying its phases.
+        """
+        xp = self.xp
+        m = len(src)
+        require(lower.shape == e.shape == (m,) and bool((lower > 0).all()), 'Bad shifted edge')
+        y = xp.empty_like(src)
+        leak = xp.empty(m, dtype=xp.float64)
+        upper, delta = xp.empty_like(leak), xp.empty_like(leak)
+
+        def action(x, sl):
+            out = self.op(x if sign == 1 else x.conj())
+            if sign == -1:
+                out = out.conj()
+            return .5*out-e[sl, None]*x
+
+        # Use the Hamiltonian on the full basis during the proposals.
+        # Positive curvature is not needed for validity of the final test.
+        for start in range(0, m, self.batch):
+            sl = slice(start, min(m, start+self.batch))
+            diag = 1./(.5*self.op.t[None, :]+xp.maximum(.125, .5*lower[sl, None]))
+            y[sl] = proposal(src[sl], lambda p: action(p, sl), diag, self.steps, xp)
+            leak[sl] = self.gram*norm(y[sl], xp)
+        # One application of I-ZZ*. All panels use the *original* proposal.
+        # This gives the leak bound even for a nonorthogonal stored frame.
+        raw = y.copy() if step < len(self.states) else y
+        for start in range(0, len(self.states), step):
+            z = resident if resident is not None else device_rows(self.states[start:start+step], sign, xp)
+            y -= (raw.conj()@z.T).conj()@z
+            del z
+        del raw
+        for start in range(0, m, self.batch):
+            sl = slice(start, min(m, start+self.batch))
+            r = src[sl]-action(y[sl], sl)
+            upper[sl], delta[sl] = bound(src[sl], y[sl], r, leak[sl], self.coupling, lower[sl], xp)
+        return y, upper, delta
+
+    def optical(self, velocity, e, local, sign, step, resident):
+        xp = self.xp
+        y, _, delta = self.solve(velocity, xp.asarray(e), xp.asarray(local), sign, step, resident)
+        return y, delta
+
+    def estimate(self, body, head, optical, e, local, d, diameter, sign, step, resident):
+        xp = self.xp
+        fields, n, ng = body.shape
+        rows = (fields*n, ng)
+        levels = xp.tile(xp.asarray(e-d), fields)
+        lower = xp.tile(xp.asarray(local+d), fields)
+        penalty = 0.
+        if optical is not None:
+            v, delta = optical
+            body += head[:, None, None]*v[None]
+            penalty = xp.abs(head[:, None])*delta[None]*xp.sqrt(diameter)
+        src = body.reshape(rows)
+        upper = self.solve(src, levels, lower, sign, step, resident)[1]
+        mass = inner(src, src, xp).reshape(fields, n)
+        best = integrate(mass, upper.reshape(fields, n), xp.asarray(d), xp)
+        return (xp.sqrt(best)+penalty)**2
