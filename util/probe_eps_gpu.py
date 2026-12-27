@@ -363,12 +363,20 @@ def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0, cuts=Non
 def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, iterations=3,
         density_matrix=None, stream_orbitals=False,
         goal_meV=.01, source_tolerance=1.e-5, batch=16, field_batch=1, final_batch=0, scratch=None, velocity=None,
-        dielectric_columns=0, gcr=0, sweep=None, xp=np):
+        dielectric_columns=0, gcr=0, sweep=None, all_products=False, extend_density=False, xp=np):
     tic = time.perf_counter()
     require(density_matrix is None or (orbital is None and contrast is None),
             'Choose orbital labels or a density matrix')
     model = Model(root, mesh, velocity)
-    require(model.source_cutoff <= cutoff <= model.maximum and type(iterations) is int and 0 <= iterations
+    support = None
+    if all_products:
+        from product_support import Support
+        require(cutoff is None and sweep is None, 'All products cannot be combined with a cutoff or sweep')
+        support = Support(model)
+    else:
+        require(not extend_density and cutoff is not None and model.source_cutoff <= cutoff <= model.maximum,
+                'Invalid target cutoff or density extension without --all-products')
+    require(type(iterations) is int and 0 <= iterations
             and 0 <= goal_meV < np.inf and 0 <= source_tolerance < np.inf
             and type(batch) is int and batch > 0 and type(field_batch) is int and field_batch > 0
             and type(final_batch) is int and final_batch >= 0
@@ -378,8 +386,11 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
     ids = list(range(len(model.stars))) if q is None else [q-1]
     require(0 <= ids[0] < len(model.stars), 'Invalid one-based irreducible point')
     target = goal_meV*.001/sum(len(model.stars[i].blocks) for i in ids)
-    shape, _ = w4.fft_layout(model.stars, model.mesh)
-    grid = tuple(int(a//b) for a, b in zip(shape, model.mesh))
+    if support is None:
+        shape, _ = w4.fft_layout(model.stars, model.mesh)
+        grid = tuple(int(a//b) for a, b in zip(shape, model.mesh))
+    else:
+        shape, grid = support.shape, support.grid
     command = Path(program).resolve(strict=True)
     identity = digest(command)
     print(f'Product grid {shape}, transition grid {grid}, {model.n} bands', flush=True)
@@ -398,9 +409,17 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
     source_half_meV = half_meV = 0.
     for iq in ids:
         star = model.stars[iq]
-        op = Response(model, iq, cutoff, grid, batch, command, scratch, xp,
+        view = model if support is None else support.extend(model, iq)
+        op = Response(view, iq, cutoff if support is None else np.inf, grid, batch, command, scratch, xp,
                       field_batch=field_batch, final_batch=final_batch)
-        bare, x, scales = fields(model, iq, op, rho, shape, charge)
+        meta = {}
+        if support is None:
+            bare, x, scales = fields(model, iq, op, rho, shape, charge)
+        else:
+            bare, x, scales, added = support.fields(op, rho, charge, len(star.g), extend_density)
+            meta = dict(wave_order=len(star.g), additional_bare_eV=added)
+            if extend_density:
+                total[-2:] += added
         directions = []
         total += bare
         for axis in range(len(star.blocks)):
@@ -412,8 +431,8 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
                           *row['interval_correction_eV']]
             clear(xp)
         blocks.append(dict(q=iq+1, members=len(star.members), source_order=len(op.low),
-                           order=len(op.keep), bare_eV=bare, directions=directions))
-        del op, x
+                           order=len(op.keep), bare_eV=bare, directions=directions, **meta))
+        del op, x, view
     if density_matrix is not None:
         require(matrix_hash == digest(density_matrix), 'Density matrix changed during probe')
     require(model.verify() == model.fingerprints and digest(command) == identity, 'Inputs changed during probe')
@@ -423,13 +442,19 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
     extra = {}
     if cuts is not None:
         extra['sweep'] = combine_sweeps(cuts, blocks, bare, old_lo, old_hi)
+    if support is not None:
+        added = fsum(b['additional_bare_eV'] for b in blocks)
+        extra.update(product_support=support.report(), extend_density=extend_density,
+                     product_support_sha256=digest(Path(__file__).with_name('product_support.py')),
+                     additional_bare_eV=added, target_bare_eV=bare+(added if extend_density else 0.))
     return dict(**extra, scope='Numerical residual estimate for the larger static band-cRPA dielectric at fixed spectrum',
                 complete=q is None, mesh=model.mesh.tolist(), grid=list(grid), backend=xp.__name__,
                 source_sha256=model.fingerprints, weights_sha256=identity,
                 probe_sha256=digest(Path(__file__)), action_sha256=digest(Path(__file__).with_name('static_response.py')),
                 batch=batch, field_batch=field_batch, final_batch=final_batch,
                 gcr_restart=gcr, max_updates=iterations, dielectric_columns=dielectric_columns,
-                bands=model.n, occupied=model.occ, source_Ry=model.source_cutoff, target_Ry=float(cutoff),
+                bands=model.n, occupied=model.occ, source_Ry=model.source_cutoff,
+                target_Ry=float(cutoff) if support is None else None,
                 density_matrix_sha256=matrix_hash, charge=charge, streamed_orbitals=stream_orbitals,
                 orbital=orbital, contrast=contrast, external_overlap_error=error, blocks=blocks,
                 bare_eV=bare, source_eV=old, source_interval_eV=[old_lo, old_hi], interval_eV=[lo, hi],
@@ -444,7 +469,11 @@ def main():
     parser.add_argument('source', type=Path, help='Completed scan_bands.py directory, e.g. scan/b800')
     parser.add_argument('output', type=Path, help='New JSON report')
     parser.add_argument('--mesh', nargs=3, type=int, required=True)
-    parser.add_argument('--cutoff', required=True, type=float, help='Larger dielectric cutoff in Ry')
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument('--cutoff', type=float, help='Larger dielectric cutoff in Ry')
+    target.add_argument('--all-products', action='store_true', help='Include all transition product components')
+    parser.add_argument('--extend-density', action='store_true',
+                        help='Also include all external charge components at the all-product endpoint')
     parser.add_argument('--sweep', nargs='*', type=float, metavar='RY',
                         help='Also bound every intermediate cutoff. Optionally split the range at given points')
     parser.add_argument('--orbital', type=int, help='One-based Wannier orbital (default 1)')
@@ -478,7 +507,8 @@ def main():
               q=args.q, iterations=args.iterations, goal_meV=args.goal_mev, source_tolerance=args.source_tolerance,
               batch=args.batch, field_batch=args.field_batch, final_batch=args.final_batch,
               scratch=args.scratch, velocity=args.velocity,
-              dielectric_columns=args.dielectric_columns, gcr=args.gcr, sweep=args.sweep, xp=xp)
+              dielectric_columns=args.dielectric_columns, gcr=args.gcr, sweep=args.sweep,
+              all_products=args.all_products, extend_density=args.extend_density, xp=xp)
     text = json.dumps(doc, indent=2, allow_nan=False)
     with args.output.open('x') as out:
         out.write(text+'\n')

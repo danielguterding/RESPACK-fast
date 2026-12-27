@@ -13,7 +13,9 @@ in the tensor step. For cutoff scans,
 smaller dielectric cutoffs with one GPU. Use a
 [matrix-free probe](README-probe-eps.md) to check a larger dielectric
 cutoff for selected interactions and [all intervening cutoffs](README-probe-eps.md#bounding-every-intermediate-cutoff).
-To check several densities together, use the [matrix probe for all
+To include products beyond the original wave list, use
+[`--all-products`](README-probe-eps.md#including-all-fourier-products)
+with the probe. To check several densities together, use the [matrix probe for all
 real mixtures](README-probe-eps.md#several-densities-and-all-their-cross-terms).
 For increasing band limits,
 [reuse the static band sum](README-band-scan.md) and compute just the

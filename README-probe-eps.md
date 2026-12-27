@@ -27,6 +27,8 @@ if the executable is outside `PATH`. The helper is an ordinary Fortran
 process using the static tetrahedron implementation in `calc_chiqw`. It
 runs once per irreducible point. Avoid an MPI launcher around the probe.
 
+- [`--all-products`](#including-all-fourier-products) replaces `--cutoff`
+  to include every transition Fourier component of the fixed input basis.
 - `--orbital i` selects the density of Wannier orbital $i$, numbered from
   one. Its screened quadratic form is $U_{ii}$.
 - `--contrast j` uses $(\rho_i-\rho_j)/\sqrt{2}$, so the result is
@@ -47,6 +49,106 @@ runs once per irreducible point. Avoid an MPI launcher around the probe.
   summed over the selected stars. The program writes a new JSON file
   and exits with code 2 if this precision is missed. A small radius
   can accompany a large physical change.
+
+## Including all Fourier products
+
+Two plane waves with squared momenta below $E$ can produce a
+transition with squared momentum up to $4E$. A dielectric built on
+the original list may therefore omit product components even at
+the wave-function cutoff. For a test with no further reciprocal
+cutoff on the dielectric, use a small inverse as a preconditioner
+and apply the response on the complete support.
+
+```bash
+python3 util/probe_eps_gpu.py scan/b800 full.json --mesh 3 3 3 \
+  --all-products --orbital 1 --gcr 3 --iterations 6 --field-batch 2
+python3 util/probe_eps_gpu.py scan/b800 extended.json --mesh 3 3 3 \
+  --all-products --extend-density --orbital 1 --gcr 3 --iterations 6 --field-batch 2
+```
+
+The first comparison holds the original external density and bare
+interaction fixed. It pads that density with zeros outside the
+wave-function list, while the dielectric includes the larger space.
+The second comparison uses the full Wannier product and its larger
+bare interaction **at the target only**. In each report `source_eV`
+uses the original external support. The `interval_eV` and `change_eV`
+fields use the selected target. The report lists the original
+`bare_eV`, `additional_bare_eV` available beyond the original
+support and the actual `target_bare_eV` included in the comparison.
+The added bare term is already accounted for in the screened result.
+
+The program reports `target_Ry=null` and stores the integer support
+test in `product_support`. Per star, `source_order` is the small
+inverse size, `wave_order` is the input wave count and `order` is
+the enlarged response size. These modes are available for the
+single-density probe. They cannot be combined with `--sweep` or a
+specified `--cutoff`. Use `--q` for a single-star memory test.
+The dielectric action still uses the original final-band coefficient
+table. The FFTs, potentials and iteration work vectors grow with the
+enlarged support. See [the projection tiles](#tiling-the-dielectric-action).
+No dense inverse is needed in the enlarged basis.
+
+### Integer support and aliasing
+
+The [support calculation](util/product_support.py) uses the reciprocal
+indices actually in the wave lists. Let $L$ be the least common
+multiple of the three mesh sizes. In units of $1/L$ of the reciprocal
+basis each listed wave has integer coordinate $x=L(G+k)$. The code
+checks the integer shifts of all star members against their
+mesh labels. For each wave include all $R_1^{-1}R_2 x$ where
+$R_1,R_2$ range over rotations used by the star maps. These matrices
+are unimodular. The signs from time reversal do not affect the
+symmetric bounds below.
+
+Define $m_i$ as the largest absolute coordinate and $b$ as the
+largest value of $x^TBx$ over those transformed waves. Here $B$
+is a positive definite integer approximation to the reciprocal
+metric. Its approximation error does not enter the proof. Only
+positivity and actual evaluations on the finite wave lists are
+used. The code drops this second test if a safe integer form
+cannot be obtained.
+
+Every transition product is a difference of two wave coordinates.
+A Wannier density can also be evaluated on another star member.
+Pulling such a difference back to the representative uses exactly
+the compositions above. Thus every product coordinate $p$ satisfies
+
+$$
+ |p_i|\le2m_i,\qquad p^T B p\le4b .
+$$
+
+At each $q$ append to the input list all missing $G$ satisfying
+those tests for $p=L(G+q)$. The source must already include every
+row below its own dielectric cutoff. Off the enlarged support the
+transition map is zero, the dielectric acts as the identity and the
+external products vanish. When a rotated extra row lies outside
+the physical support tests its external coefficient is set to zero
+before any wrapped FFT read.
+
+A grid of lengths $n_i>2m_i/L$ can alias two product coordinates
+only if a nonzero vector $d_i=Ln_i z_i$, with $z_i$ in
+$\{-1,0,1\}$, satisfies both $|d_i|\le4m_i$ and $d^TBd\le16b$.
+The code increases smooth grid sizes until every such period is
+excluded. These same periods apply to the Wannier products on the
+supercell. This test proves coverage for the integer mesh and fixed
+wave support. The residual intervals still use floating-point actions.
+The band truncation, electronic structure, momentum mesh and choice
+of effective model remain separate questions.
+
+### Independent dense test
+
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  python3 local-tools/test_product_support.py --program build/cpu/src/chiqw/calc_chiqw
+```
+
+The test enumerates every pair on a small oblique mesh with
+nonzero reciprocal shifts. It also zero-pads a synthetic plane-wave
+basis from 2.73 to 11.15 Ry and runs a separate dense screening
+calculation at 11.02 Ry. The full inverse tests the extended charge.
+Its principal block on the original wave list tests the fixed
+charge. Both are compared with the matrix-free calculation from
+the original 1.64 Ry checkpoint. Add `--cupy` for the device actions.
 
 ## Several densities and all their cross terms
 
@@ -440,8 +542,9 @@ the lower estimate for the Hermitian part can increase slightly.
 ## Limits, resources and verification
 
 Use the single-frequency band-cRPA mode of `scan_bands.py`. The
-target cutoff must be between the saved cutoff and the wave-function
-cutoff in Ry. The code expects the scalar little-endian wave record
+explicit target cutoff must be between the saved cutoff and the
+wave-function cutoff in Ry. The [complete product option](#including-all-fourier-products)
+constructs its own support. The code expects the scalar little-endian wave record
 format accepted by the band scan. It checks the energy, wave and
 [external velocity](README-velocity.md) prefixes, the original inputs
 and the saved Fermi threshold. Use `--velocity` to locate a moved
