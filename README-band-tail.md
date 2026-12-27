@@ -285,6 +285,108 @@ $(\sqrt J+\sqrt\alpha\,|p|\delta_v/f)^2$ using the uniform diameter
 $\alpha$ and the triangle inequality. This retains the joint
 amplitude even as the denominators change from band to band.
 
+## Every real mixture of a density basis
+
+The [subspace probe](README-probe-eps.md#several-densities-and-all-their-cross-terms)
+accepts the same `--tail-edge-ry` or `--tail-audit` options,
+including `--tail-qe` and `--tail-steps`. For example,
+
+```bash
+probe_subspace.py scan/b800 basis.npy matrix.json --mesh 3 3 3 \
+    --cutoff 12 --iterations 3 --tail-edge-ry 2.5 --batch 4 --field-batch 3
+```
+
+Read `band_tail.target` and `band_tail.change`. Each contains a real
+symmetric center $M$ and radius $R$ in eV. For **every** real
+coefficient vector $c$, the corresponding contraction lies between
+$c^T(M-R)c$ and $c^T(M+R)c$. This covers signed combinations, cross
+terms and dependent input densities. The change includes the
+finite source residual. The returned directions give the two
+field bounds and the optimized coefficient matrices. The finite
+estimate may come from an earlier step. The tail uses the last
+target trials.
+
+The additional projection workspace scales with `batch` times
+the basis dimension times the number of final plane waves.
+The FFTs still use `field-batch`. The shifted calculation needs
+additional arrays of this size for the trial and residual. Use a
+small initial-state batch to limit memory. With a nonzero
+`--final-batch` the projection streams the final frame once per
+occupied tile, field sign and star arm.
+
+### Matrix bounds for the projected fields
+
+Compute separate positive upper matrices $E_+,E_-$ for the two
+field strengths. Sum the Gram matrices over all vertices and arms.
+For each arm keep the orbital combinations together. All complex
+matrix forms below are restricted to real mixtures by taking
+their real symmetric parts.
+
+For the optical term let $B,V$ have as columns the projected
+body and scaled velocity sources above. For each mixture the
+scalar maximum occurs at an orthogonal projector $P$. The
+components $(I-P)Bc$ and $P(B+V)c$ are orthogonal. Multiplying
+the second by any phase $\lambda$ preserves their total norm.
+With $U_\pm=(B\pm\lambda(B+V))/2$, the result is
+$U_+c+(I-2P)U_-c$. Thus for any $t>0$ the Gram matrix is bounded by
+$$
+ (1+t)U_+^\dagger U_++(1+t^{-1})U_-^\dagger U_- .
+$$
+Choose $\lambda$ to maximize the real trace of
+$\lambda B^\dagger(B+V)$ and balance with the ratio of Frobenius
+norms $\|U_-\|_F/\|U_+\|_F$. If one vanishes the other Gram suffices.
+
+With `--tail-steps` the compressed solve bound is applied to
+every linear combination of proposal columns, even though the
+proposal algorithm itself is nonlinear. For source, trial and
+residual matrices $S,Y,R$, combine the leakage bounds in Euclidean
+norm $\epsilon$. For a unit mixture, bound the shifted inverse form
+by the matrix
+$$
+ \operatorname{sym}(Y^\dagger(S+R))+\frac{R^\dagger R}{L}
+ + I\left(\epsilon(\|S+R\|_F+\rho\|Y\|_F)
+ +\frac{\rho\epsilon(2\|R\|_F+\rho\epsilon)}L\right).
+$$
+This follows from the same compressed residual expansion, retaining
+$R^\dagger R$ instead of bounding all of it by a scalar. Take a
+single tangent to the concave function $\widehat F$ at the ratio
+of traces clipped to $[0,1]$. An intercept $a_0$ and slope $b_0$
+give the upper matrix $a_0 S^\dagger S/d+2b_0 I_1$ with $I_1$ the
+shifted inverse bound. At the optical point use the same balanced
+sum-of-norms inequality with the velocity error matrix
+$\alpha(\delta_v/f)^2 p^\dagger p$, for the row of head amplitudes
+$p$. Choose one **whole matrix** with smaller trace per initial
+state between projection and moment estimates. Entrywise minima
+would lose the guarantee for mixtures.
+
+### Optimizing the trial mixtures
+
+For a charge matrix $X$, trials $Y,Z$ and $U=AY,V=A^\dagger Z$,
+allow the real coefficient vector $t$ of the trials to differ from
+$c$ of the charge. Stack the weighted arms as separate rows for all
+cross products. Set
+$$
+ \begin{aligned}
+ F &= \operatorname{Re}(X^\dagger(Y+Z))/2,&
+ B &= \operatorname{Re}(X^\dagger(U+V))/(2a)-F,\\
+ P &= \operatorname{sym}(Z^\dagger U)+(U-V)^\dagger(U-V)/(4a)+E_+,&
+ Q &= -\operatorname{sym}(Z^\dagger U)+(U+V)^\dagger(U+V)/(4a)+E_- .
+ \end{aligned}
+$$
+In $F,B$ take the entrywise real part and keep both coefficient
+indices in order. The interval before subtracting the bare term is
+$$
+ 2c^TFt-t^TPt,\qquad
+ \|Xc\|^2/a-2c^TBt+t^TQt .
+$$
+Since these inequalities hold for all $t$, both quadratic penalties
+are positive semidefinite. Choose separate linear maps $t=T c$
+at the two endpoints. Start at the identity and solve for an
+improvement on the positive eigenspace above a relative cutoff
+of $10^{-12}$. Reevaluate the proposed maps in the two original
+forms. Their validity requires neither a matrix inverse nor a
+condition number bound on $P$ or $Q$.
+
 ## Verification
 
 Run the following command with the CPU build or add `--cupy` to
@@ -301,7 +403,8 @@ python3 local-tools/test_band_tail.py --program build/cpu/src/chiqw/calc_chiqw \
 ```
 
 Tests cover complex nonnormal responses, both optimized scales,
-dependent deflation columns, time reversal, translated permutations,
+dependent deflation columns, matrix bounds on signed density mixtures,
+time reversal, translated permutations,
 panelled projection and larger dense scans. The optional case retains
 first 14 and then 20 QE-based columns. For each cut it explicitly
 diagonalizes the compressed Hamiltonian and runs an independent

@@ -27,14 +27,24 @@ def upper_rule():
     return tuple(nodes)
 
 
+@lru_cache(maxsize=1)
+def coefficients():
+    nodes = upper_rule()
+    return float(nodes[0][1]), np.array([(float(2*x), float(w)) for x, w in nodes[1:]]).T
+
+
+def rule_arrays(y, xp):
+    """Broadcast all positive nodes, evaluating the whole rule in a few kernels."""
+    a, q = coefficients()
+    c, w = xp.asarray(q.reshape((2, -1)+y.ndim*(1,)))
+    return a, c, w, c+(1-c)*y
+
+
 def integrate(mass, inverse, d, xp=np):
     """Integrate the concave majorant using only mass and (G+d)^-1."""
     y = xp.minimum(1., 2*d*inverse/xp.where(mass > 0., mass, 1.))
-    nodes = upper_rule()
-    f = xp.full_like(mass, float(nodes[0][1]))
-    for x, w in nodes[1:]:
-        f += float(w)*y/(float(2*x)*(1-y)+y)
-    return (mass/d)*f
+    a, _, w, den = rule_arrays(y, xp)
+    return (mass/d)*(a+xp.sum(w*y/den, axis=0))
 
 
 def inner(a, b, xp):
@@ -99,7 +109,7 @@ class Shifted:
         self.gram = float(GRAM)
         self.coupling = .5*rec['radius_ticks']/SCALE*np.sqrt(model.n/(1-self.gram))
 
-    def solve(self, src, e, lower, sign, step, resident):
+    def solve(self, src, e, lower, sign, step, resident, *, matrix=False):
         """Apply a proposal filter and remeasure the equation in complex128.
 
         Each source row may already have arbitrary retained components
@@ -134,6 +144,12 @@ class Shifted:
             y -= (raw.conj()@z.T).conj()@z
             del z
         del raw
+        if matrix:
+            residual = xp.empty_like(y)
+            for start in range(0, m, self.batch):
+                sl = slice(start, min(m, start+self.batch))
+                residual[sl] = src[sl]-action(y[sl], sl)
+            return y, residual, leak
         for start in range(0, m, self.batch):
             sl = slice(start, min(m, start+self.batch))
             r = src[sl]-action(y[sl], sl)

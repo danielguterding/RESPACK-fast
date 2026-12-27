@@ -5,6 +5,7 @@ The retained operator and its adjoint are applied to trial fields. A
 projection on the *same* grid bounds any number of additional orthonormal
 final states with the specified energy floors. All norms are numerical.
 """
+from dataclasses import dataclass
 import json
 from math import prod
 from pathlib import Path
@@ -135,6 +136,49 @@ def extrema(x, yz, action, floor, strength, xp=np):
     return np.sort(span, axis=0), multiplier
 
 
+@dataclass
+class Vertex:
+    """One initial point in the final frame, with its retained projection."""
+    op: object
+    occ: object
+    ia: object
+    ib: object
+    pa: object
+    pb: object
+    states: object
+    sign: int
+    step: int
+    resident: object
+    initial: np.ndarray
+    local: np.ndarray
+    diameter: object
+    velocity: object
+    solver: object
+    optical: object
+
+    def body(self, pot, start, size):
+        """Assemble a field tile before uploading its final-state panel."""
+        xp, count, ng = self.op.xp, len(pot), len(self.ib)
+        src = xp.empty((count, size, ng), dtype=xp.complex128)
+        for s in range(0, size, self.op.batch):
+            sl = slice(s, min(s+self.op.batch, size))
+            selected = self.occ[start+sl.start:start+sl.stop]*self.pa
+            left = normalized_fft(selected, self.ia, self.op.shape, xp)
+            for i in range(0, count, self.op.field_batch):
+                take = slice(i, min(i+self.op.field_batch, count))
+                n = len(pot[take])
+                rows = len(left)*n
+                source = (left[None]*pot[take, None]).reshape((rows, *self.op.shape))
+                rhs = xp.fft.fftn(source, axes=(1, 2, 3)).reshape(rows, -1)
+                del source
+                product = rhs[:, self.ib]*self.pb.conj()/prod(self.op.shape)
+                src[take, sl] = product.reshape(n, len(left), -1)
+                del rhs, product
+            del left, selected
+        deflate(src.reshape(-1, ng), self.states, self.step, self.sign, xp, self.resident)
+        return src
+
+
 class BandTail:
     """Conditional upper and lower bounds for the larger-sphere contraction."""
 
@@ -201,13 +245,8 @@ class BandTail:
             del panel
         return kinetic+nl
 
-    def measure(self, op, axis, yz):
-        """Measure the symmetric and antisymmetric fields, including all skipped bands."""
+    def vertices(self, op, axis):
         xp, m = op.xp, op.model
-        n = yz.shape[1]//2
-        fields = .5*xp.hstack((yz[:, :n]+yz[:, n:], yz[:, :n]-yz[:, n:]))
-        pot = normalized_fft(fields.T*xp.asarray(op.invg), op.idx, op.shape, xp)
-        total = xp.zeros((2, 2*n), dtype=xp.float64)
         solver, last_j = None, None
         step = op.final_batch or m.n
         for group in op.groups:
@@ -244,35 +283,34 @@ class BandTail:
                     if solver is not None:
                         optical = solver.optical(velocity, initial, local, sign, step, resident)
                     velocity /= xp.asarray(local[:, None])
-                # Assemble all occupied rows of one field tile before
-                # uploading a panel. Only the FFT uses the smaller batch.
-                for col in range(0, 2*n, op.field_batch):
-                    take = slice(col, min(col+op.field_batch, 2*n))
-                    count = len(pot[take])
-                    src = xp.empty((count, m.occ, len(gv)), dtype=xp.complex128)
-                    for s in range(0, m.occ, op.batch):
-                        sl = slice(s, min(s+op.batch, m.occ))
-                        left = normalized_fft(occ[sl]*pa, ia, op.shape, xp)
-                        rows = len(left)*count
-                        source = (left[None]*pot[take, None]).reshape((rows, *op.shape))
-                        rhs = xp.fft.fftn(source, axes=(1, 2, 3)).reshape(rows, -1)
-                        del source
-                        src[:, sl] = (rhs[:, ib]*pb.conj()/prod(op.shape)).reshape(count, len(left), -1)
-                        del rhs, left
-                    deflate(src.reshape(-1, len(gv)), states, step, sign, xp, resident)
-                    amps = None if velocity is None else fields[op.zero, take]
-                    head = None if velocity is None else amps[:, None, None]*velocity[None]
-                    mass = coherent(src, head, xp)*diameter
-                    del head
-                    total[0, take] += mass.sum(axis=1)
-                    if solver is not None:
-                        weighted = solver.estimate(src, amps, optical, initial, local, self.gaps,
-                                                   diameter, sign, step, resident)
-                        mass = xp.minimum(mass, weighted)
-                    total[1, take] += mass.sum(axis=1)
-                    del src
+                yield Vertex(op, occ, ia, ib, pa, pb, states, sign, step, resident,
+                             initial, local, diameter, velocity, solver, optical)
                 del occ, velocity, optical
             del resident
+
+    def measure(self, op, axis, yz):
+        """Measure the symmetric and antisymmetric fields, including all skipped bands."""
+        xp, m = op.xp, op.model
+        n = yz.shape[1]//2
+        fields = .5*xp.hstack((yz[:, :n]+yz[:, n:], yz[:, :n]-yz[:, n:]))
+        pot = normalized_fft(fields.T*xp.asarray(op.invg), op.idx, op.shape, xp)
+        total = xp.zeros((2, 2*n), dtype=xp.float64)
+        for v in self.vertices(op, axis):
+            for col in range(0, 2*n, op.field_batch):
+                take = slice(col, min(col+op.field_batch, 2*n))
+                src = v.body(pot[take], 0, m.occ)
+                amps = None if v.velocity is None else fields[op.zero, take]
+                head = None if v.velocity is None else amps[:, None, None]*v.velocity[None]
+                mass = coherent(src, head, xp)*v.diameter
+                del head
+                total[0, take] += mass.sum(axis=1)
+                if v.solver is not None:
+                    weighted = v.solver.estimate(src, amps, v.optical, v.initial, v.local, self.gaps,
+                                                 v.diameter, v.sign, v.step, v.resident)
+                    mass = xp.minimum(mass, weighted)
+                total[1, take] += mass.sum(axis=1)
+                del src
+            del v
         return (16*np.pi/(m.volume*len(m.zone)))*host(xp, total).reshape(2, 2, n)
 
     def evaluate(self, op, axis, x, yz, action, floor, factors):
@@ -281,13 +319,9 @@ class BandTail:
         return dict(field_strength=strength.tolist(), projection_strength=projection.tolist(), scales=t.tolist(),
                     contributions_eV=(span*factors).tolist(), interval_correction_eV=(span@factors).tolist())
 
-    def report(self, blocks, bare, source_lo, source_hi):
+    def metadata(self):
         for name, sha in self.fingerprints.items():
             require(sha == digest(self.folder/name), 'QE projectors changed during probe')
-        bounds = np.full(2, bare, dtype=float)
-        for b in blocks:
-            for d in b['directions']:
-                bounds += d['band_tail']['interval_correction_eV']
         extra = {}
         scope = 'Numerical, fixed frames and response. Orthonormal additions with exact static weights.'
         if self.steps:
@@ -296,5 +330,12 @@ class BandTail:
         return dict(**extra, scope=scope, tail_steps=self.steps,
                     code_sha256=digest(Path(__file__)), evidence=self.source, points=self.records,
                     optical_velocity=self.velocity, projector_sha256=self.fingerprints,
-                    max_nonlocal_error=self.velocity_error, min_gap_Ha=float(self.gaps.min()),
-                    interval_eV=bounds.tolist(), change_eV=(bounds-[source_hi, source_lo]).tolist())
+                    max_nonlocal_error=self.velocity_error, min_gap_Ha=float(self.gaps.min()))
+
+    def report(self, blocks, bare, source_lo, source_hi):
+        bounds = np.full(2, bare, dtype=float)
+        for b in blocks:
+            for d in b['directions']:
+                bounds += d['band_tail']['interval_correction_eV']
+        return dict(**self.metadata(), interval_eV=bounds.tolist(),
+                    change_eV=(bounds-[source_hi, source_lo]).tolist())

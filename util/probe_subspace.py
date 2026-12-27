@@ -134,7 +134,7 @@ def width(a):
     return max(0., float(np.linalg.eigvalsh(a)[-1]))
 
 
-def refine(x, yz, d, initial, action, update, limit, gcr, goal, xp):
+def refine(x, yz, d, initial, action, update, limit, gcr, goal, xp, observe=None):
     """Refresh all columns together. Keep the best complete matrix inequality."""
     best = None
     trace, counts = [], []
@@ -149,6 +149,9 @@ def refine(x, yz, d, initial, action, update, limit, gcr, goal, xp):
             best = dict(step=step, half_width_eV=half, center_eV=mid.tolist(), radius_eV=err.tolist(),
                         primal_gram_eV=p.tolist(), adjoint_gram_eV=q.tolist(), balance=t, floor=floor)
         if step >= limit or half <= goal:
+            if observe is not None:
+                best['band_tail'] = observe(yz, ayaz, floor)
+                best['band_tail']['step'] = step
             break
         if gcr:
             history = []
@@ -163,7 +166,7 @@ def refine(x, yz, d, initial, action, update, limit, gcr, goal, xp):
     return dict(**best, trace=trace, gcr_raw_columns=counts)
 
 
-def compare(op, axis, x, d, steps, gcr, check, columns, goal, xp):
+def compare(op, axis, x, d, steps, gcr, check, columns, goal, xp, tail=None):
     star = op.model.stars[op.iq]
     src = replace(star, blocks=[star.blocks[axis]])
     signature = digest(src.blocks[0])
@@ -194,8 +197,12 @@ def compare(op, axis, x, d, steps, gcr, check, columns, goal, xp):
     base = contract(x[low], yz[low, :t]-x[low], d, xp)
     small = refine(x[low], yz[low], d, (ayaz[low], floor), restricted,
                    lambda p: update(p, compact), steps if gcr else 0, gcr, .5*goal, xp)
+    def measure_tail(v, av, a):
+        return tail.evaluate(op, axis, x, v, av, a, d)
+
     large = refine(x, yz, d, (ayaz, floor), lambda p: op.apply(p, axis), update,
-                   steps, gcr, max(0., goal-small['half_width_eV']), xp)
+                   steps, gcr, max(0., goal-small['half_width_eV']), xp,
+                   observe=measure_tail if tail is not None else None)
     require(signature == digest(src.blocks[0]), 'Small inverse changed during iteration')
     passes = sum(len(v['trace'])+len(v['gcr_raw_columns']) for v in (small, large))-1
     return dict(direction=axis+1, initial_relative_residual=error, inverse_sha256=signature,
@@ -211,7 +218,7 @@ def interval(c, e):
 
 def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.01, source_tolerance=1.e-5,
         batch=16, field_batch=1, final_batch=0, scratch=None, velocity=None, stream_orbitals=False,
-        dielectric_columns=0, gcr=3, xp=np):
+        dielectric_columns=0, gcr=3, xp=np, tail_edge_ry=None, tail_audit=None, tail_qe=None, tail_steps=0):
     tic = time.perf_counter()
     model = Model(root, mesh, velocity)
     require(model.source_cutoff <= cutoff <= model.maximum and type(iterations) is int and iterations >= 0
@@ -225,6 +232,12 @@ def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.0
     d = len(c)
     ids = list(range(len(model.stars))) if q is None else [q-1]
     require(0 <= ids[0] < len(model.stars), 'Invalid irreducible point')
+    tail = None
+    if tail_edge_ry is not None or tail_audit is not None:
+        from band_tail_matrix import MatrixTail
+        tail = MatrixTail(model, ids, tail_edge_ry, tail_audit, tail_qe, tail_steps)
+    else:
+        require(tail_qe is None and not tail_steps, 'Use tail options with --tail-edge-ry or --tail-audit')
     target = goal_meV*.001/sum(len(model.stars[i].blocks) for i in ids)
     shape, _ = w4.fft_layout(model.stars, model.mesh)
     grid = tuple(int(a//b) for a, b in zip(shape, model.mesh))
@@ -240,7 +253,7 @@ def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.0
         bare += part
         rows = []
         for axis in range(len(star.blocks)):
-            row = compare(op, axis, x, d, iterations, gcr, source_tolerance, dielectric_columns, target, xp)
+            row = compare(op, axis, x, d, iterations, gcr, source_tolerance, dielectric_columns, target, xp, tail)
             rows.append(row)
             old += row['saved_correction_eV']
             center += row['source']['center_eV']
@@ -256,7 +269,8 @@ def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.0
     require(digest(basis) == basis_hash and model.verify() == model.fingerprints
             and digest(command) == identity, 'Inputs changed during subspace probe')
     change = interval(other-center, rad+err)
-    return dict(scope='Numerical Loewner bounds on real mixtures of Hermitian Wannier densities',
+    extra = {} if tail is None else dict(band_tail=tail.summary(blocks, bare, center, err, interval))
+    return dict(**extra, scope='Numerical Loewner bounds on real mixtures of Hermitian Wannier densities',
                 complete=q is None, mesh=model.mesh.tolist(), grid=list(grid), backend=xp.__name__,
                 source_sha256=model.fingerprints, weights_sha256=identity, basis_sha256=basis_hash,
                 code_sha256={s: digest(Path(__file__).with_name(s+'.py')) for s in
@@ -288,6 +302,13 @@ def main():
     parser.add_argument('--final-batch', type=int, default=0)
     parser.add_argument('--dielectric-columns', type=int, default=0)
     parser.add_argument('--weights', default='calc_chiqw_weights')
+    tail = parser.add_mutually_exclusive_group()
+    tail.add_argument('--tail-edge-ry', type=float, help='Assumed absolute lower energy for all omitted bands in Ry')
+    tail.add_argument('--tail-audit', type=Path, nargs='+', metavar='POINT',
+                      help='Use qe_band_count.py point folders to verify energy floors')
+    parser.add_argument('--tail-steps', type=int, default=0,
+                        help='Use N trial steps for a shifted QE inverse moment, requires --tail-audit')
+    parser.add_argument('--tail-qe', type=Path, help='qe_nc_beta export for a tail audit or nonlocal velocity')
     parser.add_argument('--velocity', type=Path)
     parser.add_argument('--scratch', type=Path)
     parser.add_argument('--stream-orbitals', action='store_true')
@@ -312,6 +333,9 @@ def main():
     print('All stars' if doc['complete'] else 'Partial star contribution',
           'unit mixture change', doc['change']['unit_mixture_range_eV'], 'eV',
           'numerical half-width', doc['change']['half_width_meV'], 'meV')
+    if 'band_tail' in doc:
+        print('Unit mixture change including empty bands',
+              doc['band_tail']['change']['unit_mixture_range_eV'], 'eV')
     if not doc['goal_reached']:
         print('Numerical width target missed. Report retained.', file=sys.stderr)
         return 2

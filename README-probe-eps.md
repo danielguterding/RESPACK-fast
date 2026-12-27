@@ -154,6 +154,10 @@ the original 1.64 Ry checkpoint. Add `--cupy` for the device actions.
 
 ## Several densities and all their cross terms
 
+To bound additional bands at the same time, see the
+[empty-band matrix test](README-band-tail.md#every-real-mixture-of-a-density-basis).
+It uses the same density basis and optional checked QE spectra.
+
 [`probe_subspace.py`](util/probe_subspace.py) tests a set of Hermitian
 density matrices together. It encloses the interaction of **every
 real linear combination** in their span. To use the first two diagonal

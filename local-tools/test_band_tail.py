@@ -122,6 +122,102 @@ def check(doc, values, evidence, label):
     print(f'{label} [{lo:.12g}, {hi:.12g}] eV contains {values}', flush=True)
 
 
+def matrices(xp):
+    """Check matrix inequalities on dependent, nonnormal and complex inputs."""
+    from band_tail_matrix import coherent_form, endpoints, gram, moment_form, tangent
+
+    rng = np.random.default_rng(864)
+
+    def z(*size):
+        return rng.uniform(-1., 1., size)+1j*rng.uniform(-1., 1., size)
+
+    def positive(m):
+        assert np.isfinite(m).all() and np.linalg.eigvalsh(m).min() >= -1.e-9, np.linalg.eigvalsh(m)
+
+    for k in range(60):
+        d, n, ng = 5, 3, 10
+        b, v = z(2, d, n, ng)
+        if k % 5 == 0:
+            v *= 0.
+        q = coherent_form(xp.asarray(b), xp.asarray(v), xp)
+        p, _ = np.linalg.qr(z(ng, k % ng+1))
+        w = b+(v@p)@p.conj().T
+        positive(host(xp, q-gram(xp.asarray(w), xp.asarray(w), xp)))
+        # The compressed shifted solution is known without a proposal.
+        gap = .6+np.abs(z(n, ng))
+        floor = np.full(n, .6)
+        exact = b/(gap+floor[:, None])
+        y = exact+z(*b.shape)*10.**rng.uniform(-8., .5)
+        residual = b-y*(gap+floor[:, None])
+        h = moment_form(*(xp.asarray(a) for a in (b, y, residual, np.zeros((d, n)))),
+                        0., xp.asarray(2*floor), xp)
+        base = gram(xp.asarray(b), xp.asarray(b), xp)
+        positive(host(xp, h)-gram(b, exact, np))
+        estimate = tangent(base, h, xp.asarray(floor), xp)
+        nodes, weights = np.polynomial.legendre.leggauss(48)
+        weight = np.zeros_like(gap)
+        for t, u in zip((nodes+1)/2, weights):
+            weight += 6*u*t*(1-t)**2/(t*gap+(1-t)*floor[:, None])
+        positive(host(xp, estimate)-gram(b, b*weight, np))
+        # One nonnormal operator, with several separate charged arms.
+        a = z(ng, ng)
+        a = .5*np.eye(ng)+a.conj().T@a
+        f = z(ng, ng)
+        a += .6j*(f+f.conj().T)
+        c = z(8, ng)
+        diag = .5*(1+np.exp(2j*np.pi*rng.random(8)))*rng.random(8)
+        x = z(ng, n*d)
+        y, r = np.linalg.solve(a, x), np.linalg.solve(a.conj().T, x)
+        y += z(*x.shape)*10.**rng.uniform(-10., -.5)
+        if k % 2:
+            x[:, d-1::d] = 2*x[:, ::d]
+            y[:, d-1::d] = 2*y[:, ::d]
+            r[:, d-1::d] = 2*r[:, ::d]
+        def prod(u, v):
+            return u.reshape(-1, d).conj().T@v.reshape(-1, d)
+        def sym(u):
+            return .5*(u+u.T).real
+        def matrix(u):
+            return sym(prod(u, u))
+        strength = np.stack([matrix(c@(y+s*r)/2) for s in (1, -1)])
+        yr, av = np.hstack((y, r)), np.hstack((a@y, a.conj().T@r))
+        lo, hi, _, _ = endpoints(xp.asarray(x), xp.asarray(yr), xp.asarray(av), d, .5, strength, xp)
+        u, v = x-a@y, x-a.conj().T@r
+        center = sym(prod(x, y-x)+prod(r, u))
+        positive(lo-(center-matrix(u-v)/2-strength[0]))
+        positive(center+matrix(u+v)/2+strength[1]-hi)
+        for op in [a, a+c.conj().T@(diag[:, None]*c)]:
+            true = sym(prod(x, np.linalg.solve(op, x)-x))
+            positive(true-lo)
+            positive(hi-true)
+    print('Joint matrix checks passed', flush=True)
+
+
+def matrix_scan(src, helper, folder, xp):
+    from test_probe_subspace import verify
+    import probe_subspace as sub
+    basis = folder/'matrix.npy'
+    c = np.zeros((5, 3, 3), complex)
+    c[0, 0, 0] = c[1, 1, 1] = 1.
+    c[2, 0, 1] = c[2, 1, 0] = .5
+    c[3, 0, 1], c[3, 1, 0] = -.5j, .5j
+    c[4] = c[0]-c[1]+.3*c[3]
+    np.save(basis, c)
+    doc = sub.run(src, [3]*3, 2.71, helper, basis, iterations=1, batch=3,
+                  field_batch=3, final_batch=3, tail_edge_ry=1.6, xp=xp)
+    def value(p):
+        t = w4.run(p, [3]*3, xp=np)['W']
+        m = np.einsum('aij,ijkl,bkl->ab', c, t, c).real
+        return (m+m.T)*.5
+    old = value(src)
+    t = doc['band_tail']
+    for n in (8, 9, 10):
+        actual = value(folder/f'large/b{n}')
+        verify(t['target'], actual)
+        verify(t['change'], actual-old)
+    print('SYNTHETIC_MATRIX', t['change']['unit_mixture_range_eV'])
+
+
 def synthetic(work, args, xp):
     sample = work/'source'
     fixture(sample)
@@ -145,6 +241,7 @@ def synthetic(work, args, xp):
         assert doc['band_tail']['optical_velocity'] == 'kinetic'
     rejected(lambda: probe.run(src, [3]*3, 2.71, args.weights, tail_edge_ry=1.6, tail_steps=2, xp=xp),
              'require positive')
+    matrix_scan(src, args.weights, work, xp)
     # A finite star, complete product space and a nonzero added bare interaction.
     options = dict(q=2, all_products=True, extend_density=True, tail_edge_ry=1.6,
                    iterations=0, batch=3, field_batch=2, xp=xp)
@@ -225,6 +322,11 @@ def silicon(root, args, xp):
     parts = [root/f'k{k}' for k in (3, 2, 4, 1)]
     values = [w4.run(root/f'scan/b{n}', [3]*3, selection='1', xp=np)['W'][0, 0, 0, 0].real
               for n in (14, 20)]
+    from test_probe_subspace import verify
+    import probe_subspace as sub
+    basis = root/'basis.npy'
+    c = np.array([1., -2.])
+    np.save(basis, c[:, None, None])
     for n in [14, 20]:
         here = root/f'scan/b{n}'
         doc = probe.run(here, [3]*3, 2.71, args.weights, iterations=0, tail_audit=parts, tail_qe=root,
@@ -242,6 +344,11 @@ def silicon(root, args, xp):
         check(shifted, ref, 'QE point reports', f'SILICON_MOMENT_{n}')
         left, right = shifted['band_tail']['interval_eV']
         assert t['interval_eV'][0] < left <= right <= t['interval_eV'][1]+1.e-12
+        full = sub.run(here, [3]*3, 2.71, args.weights, basis, iterations=0, tail_audit=parts, tail_qe=root,
+                       tail_steps=8, batch=3, field_batch=2, final_batch=7 if n == 14 else 0, xp=xp)
+        for value in ref:
+            verify(full['band_tail']['target'], value*np.outer(c, c))
+        print('SILICON_MATRIX', n, full['band_tail']['target']['unit_mixture_range_eV'])
     rejected(lambda: probe.run(path, [3]*3, 2.71, args.weights, tail_edge_ry=1., xp=xp), 'tail-qe')
     rejected(lambda: probe.run(path, [3]*3, 2.71, args.weights, tail_audit=parts[:-1], tail_qe=root,
                                xp=xp), 'every representative')
@@ -270,6 +377,7 @@ def main():
             del os.environ[key]
     algebra(xp)
     moments(xp)
+    matrices(xp)
     with tempfile.TemporaryDirectory() as work:
         synthetic(Path(work).resolve(), args, xp)
     if all(opt):
