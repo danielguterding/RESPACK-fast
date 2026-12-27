@@ -240,7 +240,7 @@ def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.0
         batch=16, field_batch=1, final_batch=0, gemm_batch=0, scratch=None, velocity=None, stream_orbitals=False,
         dielectric_columns=0, gcr=3, xp=np, tail_edge_ry=None, tail_audit=None, tail_qe=None, tail_steps=0, tail_variance=False,
         all_products=False, extend_density=False, operator_spec=None, tail_geometry=False, tail_batch=0, tail_single=False,
-        gcr_single=False):
+        gcr_single=False, state_cache_mib=None):
     tic = time.perf_counter()
     model = Model(root, mesh, velocity, operator_spec=operator_spec)
     support = None
@@ -292,7 +292,8 @@ def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.0
         star = model.stars[iq]
         view = model if support is None else support.extend(model, iq)
         op = Response(view, iq, cutoff if support is None else np.inf, grid, batch, command, scratch, xp,
-                      field_batch=field_batch, final_batch=final_batch, gemm_batch=gemm_batch)
+                      field_batch=field_batch, final_batch=final_batch, gemm_batch=gemm_batch,
+                      state_cache_mib=state_cache_mib)
         part, x = fields(op, rho, charges, offset=offsets.get(iq),
                          original=model if support is not None and not extend_density else None)
         meta = {}
@@ -319,6 +320,8 @@ def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.0
             print(f"q={iq+1} direction={axis+1} target radius {1000*row['target']['half_width_eV']:.8g} meV",
                   flush=True)
             clear(xp)
+        if op.cache is not None:
+            meta['state_cache'] = op.cache.report()
         blocks.append(dict(q=iq+1, members=len(star.members), source_order=len(op.low), order=len(op.keep),
                            bare_eV=part.tolist(), directions=rows, **meta))
         del op, x, view
@@ -371,6 +374,8 @@ def main():
     parser.add_argument('--source-tolerance', type=float, default=1.e-5)
     parser.add_argument('--batch', type=int, default=16)
     parser.add_argument('--field-batch', type=int, default=1)
+    parser.add_argument('--state-cache-mib', type=int,
+                        help='Reuse virtual panels for time reversal and retain up to this many MiB across actions')
     parser.add_argument('--gemm-batch', type=int, default=0,
                         help='Initial bands per pair of matrix products, 0 to use --batch')
     parser.add_argument('--final-batch', type=int, default=0)

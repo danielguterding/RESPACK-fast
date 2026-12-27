@@ -73,6 +73,16 @@ def measure(op, axis, widths, columns, rounds=1, *, gcr_single=False):
               f'delta={delta:.6g} adjoint={adj:.6g}', flush=True)
         return result
 
+    if op.cache is not None:
+        # Keep a streamed, double-precision reference independent of
+        # the reuse schedule and exclude this call from the counters.
+        cache, op.cache = op.cache, None
+        try:
+            baseline, lower = op.apply(yz, axis)
+            ref = host(xp, baseline)
+            del baseline
+        finally:
+            op.cache = cache
     try:
         for width in dict.fromkeys((op.batch, *widths)):
             op.gemm_batch = width
@@ -104,6 +114,8 @@ def main():
     cli.add_argument('--final-batch', type=int, default=0)
     cli.add_argument('--rounds', type=int, default=1)
     cli.add_argument('--columns', type=int, help='Fields per sign, default is the size of the star')
+    cli.add_argument('--state-cache-mib', type=int,
+                     help='Reuse reversed virtual panels and retain at most this many MiB of states')
     cli.add_argument('--gcr-single', action='store_true',
                      help='Also time approximate search images against the same full action')
     cli.add_argument('--numpy', action='store_true')
@@ -127,7 +139,7 @@ def main():
     shape, _ = fft_layout(model.stars, model.mesh)
     grid = tuple(int(a//b) for a, b in zip(shape, model.mesh))
     op = Response(model, arg.q-1, cutoff, grid, arg.batch, command, arg.scratch, xp,
-                  field_batch=arg.field_batch, final_batch=arg.final_batch)
+                  field_batch=arg.field_batch, final_batch=arg.final_batch, state_cache_mib=arg.state_cache_mib)
     results = measure(op, arg.axis-1, arg.gemm_batch, columns, arg.rounds, gcr_single=arg.gcr_single)
     require(digest(command) == sha and model.fingerprints == model.verify(), 'Changed inputs')
     doc = dict(source_sha256=model.fingerprints, weights_sha256=sha, backend=xp.__name__,
@@ -136,6 +148,8 @@ def main():
                benchmark_sha256=digest(Path(__file__)), mesh=arg.mesh, grid=grid, bands=model.n,
                occupied=model.occ, cutoff_Ry=float(cutoff), q=arg.q, axis=arg.axis, columns=columns,
                batch=op.batch, field_batch=op.field_batch, final_batch=op.final_batch, results=results)
+    if op.cache is not None:
+        doc['state_cache'] = op.cache.report()
     with arg.output.open('x') as out:
         json.dump(doc, out, indent=2, allow_nan=False)
         out.write('\n')

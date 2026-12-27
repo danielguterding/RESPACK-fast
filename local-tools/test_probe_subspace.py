@@ -101,7 +101,9 @@ def comparison(low, high, helper, folder, xp):
     for iterations, mixed in ((0, False), (3, False), (3, True)):
         data = sub.run(low, [3]*3, 2.71, helper, basis, iterations=iterations, goal_meV=1.e-7,
                        field_batch=5, batch=2, gemm_batch=3, stream_orbitals=bool(iterations),
-                       dielectric_columns=4 if iterations else 0, gcr=iterations, xp=xp, gcr_single=mixed)
+                       dielectric_columns=4 if iterations else 0, gcr=iterations, xp=xp, gcr_single=mixed,
+                       state_cache_mib=0 if mixed else None)
+        assert all(('state_cache' in block) == mixed for block in data['blocks'])
         assert data.get('gcr_single', False) is mixed
         if mixed:
             images = sum(v['target']['gcr_single_images'] for b in data['blocks'] for v in b['directions'])

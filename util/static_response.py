@@ -294,12 +294,77 @@ def negative_cost(weight, invg, optical, initial, final, xp):
     return float(np.sum(-weight.real[i, j]*cost))
 
 
+class StateCache:
+    """One bounded set of full-precision wave panels for a single response.
+
+    The current streamed panel can also serve the opposite time direction
+    without a second upload. Occupied and virtual slots are always distinct.
+    The storage limit applies to retained panels, not FFT or GEMM workspace.
+    """
+
+    def __init__(self, model, step, mib, xp):
+        require(type(mib) is int and mib >= 0, 'Invalid state cache size')
+        self.xp = xp
+        self.limit = mib << 20
+        self.fixed = {}
+        self.used = self.uploads = self.transferred = self.reads = self.baseline = self.flips = 0
+        self.calls = self.mixed = 0
+        # The occupied panels are needed for every destination panel.
+        # Prefer representatives visited most often. Fill any spare room
+        # with final panels. Never evict a retained panel during a solve.
+        reserve = self.limit
+        self.keep = set()
+        if reserve:
+            def plan(role, j, lo, hi):
+                nonlocal reserve
+                size = (hi-lo)*len(model.states[j][0])*16
+                if size <= reserve:
+                    self.keep.add((role, j, lo, hi))
+                    reserve -= size
+            counts = np.bincount(model.ids, minlength=len(model.states))
+            for j in np.argsort(-counts, kind='stable'):
+                plan('initial', int(j), 0, model.occ)
+            for j in range(len(model.states)):
+                for first in range(model.skip, model.n, step):
+                    plan('final', j, first, min(first+step, model.n))
+
+    def panel(self, key, rows, sign, single=False, previous=None):
+        """Keep a private array and its current sign together, including on a cache hit."""
+        self.reads += 1
+        self.baseline += rows.size*(8 if single else 16)
+        panel = previous if previous is not None else self.fixed.get(key)
+        if panel is None:
+            data = device_rows(rows, sign, self.xp, single=single and key not in self.keep)
+            self.transferred += data.nbytes
+            self.uploads += 1
+            panel = [sign, data]
+            if key in self.keep:
+                self.fixed[key] = panel
+                self.used += data.nbytes
+                require(self.used <= self.limit, 'Wave panel cache exceeded its budget')
+        if sign != panel[0]:
+            # device_rows always makes a private copy. No other consumer
+            # of this slot can still be active on the current stream.
+            panel[1].imag *= -1
+            panel[0] = sign
+            self.flips += 1
+        return panel
+
+    def report(self):
+        return dict(limit_bytes=self.limit, retained_bytes=self.used, retained_panels=len(self.fixed),
+                    actions=self.calls, trial_images=self.mixed, panel_requests=self.reads,
+                    uploads=self.uploads, conjugations=self.flips, uploaded_bytes=self.transferred,
+                    unshared_bytes=self.baseline)
+
+
 class Response:
     """Apply the dielectric and its adjoint in a single pass over occupied states."""
 
     def __init__(self, model, iq, cutoff, shape, batch, program, scratch, xp, *, field_batch=1, final_batch=0,
-                 gemm_batch=0):
+                 gemm_batch=0, state_cache_mib=None):
         self.model, self.iq, self.xp = model, iq, xp
+        require(state_cache_mib is None or (type(state_cache_mib) is int and state_cache_mib >= 0),
+                'Invalid state cache size')
         self.shape = tuple(map(int, shape))
         self.batch = batch
         require(type(field_batch) is int and field_batch > 0, 'Invalid field batch')
@@ -334,10 +399,16 @@ class Response:
         order = sorted(range(len(model.zone)), key=frame)
         self.groups = [list(points) for _, points in groupby(order, key=frame)]
 
+        self.cache = None
+        if state_cache_mib is not None:
+            self.cache = StateCache(model, self.final_batch or model.n, state_cache_mib, xp)
+            # Keep groups, including the sign, unchanged for the tail audit.
+            self.shared = [list(points) for _, points in groupby(order, key=lambda k: frame(k)[0])]
+
     def batches(self):
         """Visit the full star before evicting each final-band panel."""
         step = self.final_batch or self.model.n
-        for points in self.groups:
+        for points in (self.shared if self.cache is not None else self.groups):
             for first in range(self.model.skip, self.model.n, step):
                 last = min(self.model.n, first+step)
                 for k in points:
@@ -432,6 +503,11 @@ class Response:
         head = xp.zeros(nc, dtype=xp.complex128)
         loss = 0.
         previous, virtual, optical_frame = None, None, None
+        cache = self.cache
+        panel = previous_slot = None
+        if cache is not None:
+            cache.calls += 1
+            cache.mixed += int(mixed)
         for k, first, last in self.batches():
             l = self.dest[k]
             i, j = m.ids[k], m.ids[l]
@@ -443,14 +519,29 @@ class Response:
                 del virtual, optical_frame
                 # The optical operator and its velocity checks always use
                 # the original coefficients, even for an approximate image.
-                if mixed and self.gamma:
+                if cache is not None:
+                    # In the shared traversal both signs of a virtual
+                    # panel are consecutive. Drop the old one before
+                    # allocating a different panel, even with no cache.
+                    slot = ('final', j, first, last)
+                    if slot != previous_slot:
+                        panel = None
+                    panel = cache.panel(slot, other[first:last], target.reversal,
+                                        single=mixed and not self.gamma, previous=panel)
+                    previous_slot = slot
+                    optical_frame = panel[1] if mixed and self.gamma else None
+                    virtual = panel[1].astype(xp.complex64, copy=False) if mixed else panel[1]
+                elif mixed and self.gamma:
                     optical_frame = device_rows(other[first:last], target.reversal, xp)
                     virtual = optical_frame.astype(xp.complex64)
                 else:
                     optical_frame = None
                     virtual = device_rows(other[first:last], target.reversal, xp, single=mixed)
                 previous = key
-            occ = device_rows(coeff[:m.occ], member.reversal, xp)
+            if cache is None:
+                occ = device_rows(coeff[:m.occ], member.reversal, xp)
+            else:
+                occ = cache.panel(('initial', i, 0, m.occ), coeff[:m.occ], member.reversal)[1]
             a, pa = physical(member, g, m.den)
             b, pb = physical(target, gv, m.den)
             ia, ib = self.index(a), self.index(b-self.shift[k])
@@ -495,7 +586,7 @@ class Response:
                     del projected
                 del left
             del occ, opt, weight
-        del virtual, optical_frame, pot
+        del virtual, optical_frame, panel, pot
         output = yz.copy()
         for col in range(nc):
             output[:, col] += xp.fft.fftn(total[col]).ravel()[self.idx]*inv/prod(self.shape)

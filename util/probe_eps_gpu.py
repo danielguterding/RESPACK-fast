@@ -421,7 +421,8 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
         goal_meV=.01, source_tolerance=1.e-5, batch=16, field_batch=1, final_batch=0, gemm_batch=0, scratch=None, velocity=None,
         dielectric_columns=0, gcr=0, sweep=None, all_products=False, extend_density=False, xp=np,
         tail_edge_ry=None, tail_audit=None, tail_qe=None, tail_steps=0, tail_variance=False,
-        operator_spec=None, tail_geometry=False, tail_batch=0, tail_single=False, gcr_single=False):
+        operator_spec=None, tail_geometry=False, tail_batch=0, tail_single=False, gcr_single=False,
+        state_cache_mib=None):
     tic = time.perf_counter()
     require(density_matrix is None or (orbital is None and contrast is None),
             'Choose orbital labels or a density matrix')
@@ -481,7 +482,8 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
         star = model.stars[iq]
         view = model if support is None else support.extend(model, iq)
         op = Response(view, iq, cutoff if support is None else np.inf, grid, batch, command, scratch, xp,
-                      field_batch=field_batch, final_batch=final_batch, gemm_batch=gemm_batch)
+                      field_batch=field_batch, final_batch=final_batch, gemm_batch=gemm_batch,
+                      state_cache_mib=state_cache_mib)
         meta = {}
         if support is None:
             bare, x, scales = fields(model, iq, op, rho, shape, charge)
@@ -501,6 +503,8 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
             total[1:] += [row['source_correction_eV'], *row['source_interval_correction_eV'],
                           *row['interval_correction_eV']]
             clear(xp)
+        if op.cache is not None:
+            meta['state_cache'] = op.cache.report()
         blocks.append(dict(q=iq+1, members=len(star.members), source_order=len(op.low),
                            order=len(op.keep), bare_eV=bare, directions=directions, **meta))
         del op, x, view
@@ -567,6 +571,8 @@ def main():
     parser.add_argument('--source-tolerance', type=float, default=1.e-5, help='Small inverse residual test')
     parser.add_argument('--batch', type=int, default=16, help='Initial bands per FFT batch')
     parser.add_argument('--field-batch', type=int, default=1, help='Fields per transition projection and FFT tile')
+    parser.add_argument('--state-cache-mib', type=int,
+                        help='Reuse virtual panels for time reversal and retain up to this many MiB across actions')
     parser.add_argument('--gemm-batch', type=int, default=0,
                         help='Initial bands per pair of matrix products, 0 to use --batch')
     parser.add_argument('--final-batch', type=int, default=0, help='Maximum final bands on device, 0 for all')
@@ -602,7 +608,7 @@ def main():
               density_matrix=args.density_matrix, stream_orbitals=args.stream_orbitals,
               q=args.q, iterations=args.iterations, goal_meV=args.goal_mev, source_tolerance=args.source_tolerance,
               batch=args.batch, field_batch=args.field_batch, final_batch=args.final_batch,
-              gemm_batch=args.gemm_batch,
+              gemm_batch=args.gemm_batch, state_cache_mib=args.state_cache_mib,
               scratch=args.scratch, velocity=args.velocity, operator_spec=args.operator_spec,
               dielectric_columns=args.dielectric_columns, gcr=args.gcr, sweep=args.sweep,
               all_products=args.all_products, extend_density=args.extend_density, xp=xp,

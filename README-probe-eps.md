@@ -684,7 +684,7 @@ resident, add `--batch 12 --field-batch 4 --final-batch 1024`.
 | `--batch` | 16 | Initial states transformed together |
 | `--gemm-batch` | 0 | Initial states per pair of projections, zero uses `--batch` |
 | `--field-batch` | 1 | Columns transformed and projected in one pair of complex GEMMs |
-| `--final-batch` | 0 | Maximum rows of the final-state wave table on the device, with zero meaning all |
+| `--final-batch` | 0 | Final-state rows per active panel, with zero meaning all |
 
 By default the initial FFT and matrix multiplication use the same
 tile. To reduce repeated access to the large final table, try
@@ -721,6 +721,49 @@ initial-state transforms for each panel. Use a large enough panel
 to limit this extra work. No transitions are dropped. Negative
 weight estimates use a separate maximum wave norm per panel, so
 the lower estimate for the Hermitian part can increase slightly.
+
+### Reusing wave functions
+
+Both probes and the timing script accept `--state-cache-mib M`.
+If omitted, the previous transfer order and allocations are used.
+Start with `--state-cache-mib 0`. This groups final states by their
+irreducible representative and panel before processing the two
+time directions. The second direction conjugates the private device
+array in place. The G-vector map, phases, initial point, velocity,
+weights and charge columns are still evaluated for every full-zone
+member. No time-reversal relation is imposed on the input fields.
+A positive `--final-batch` can change the order of summation.
+
+For example, `--state-cache-mib 4096` also retains up to 4096 MiB
+of wave coefficients for later applications of the same operator.
+Storage is allocated on first use. The plan prioritizes the initial
+panels of the most frequently visited representatives and spends
+the remainder on whole final panels that fit. Initial and final
+panels are separate, even when some occupied labels overlap.
+The cache lasts for one irreducible response point, including all
+its optical directions. The FFT workspace, current streamed panel,
+density and projected tiles, inverse panels, tail solver and the
+memory pool are **additional** costs. Reserve room for them first.
+The code does not infer a safe cache size from free memory.
+
+Resident coefficients are complex double precision, including on
+a first request from a mixed GCR trial. A trial requiring single
+precision casts the current panel on the device. Outside the cache,
+a nonoptical mixed trial transfers single precision as before.
+Double-precision actions and optical checks never read a rounded
+trial table. A short mixed-only traversal can transfer more bytes
+if a retained panel has to be loaded in double precision first.
+
+For each response point, `state_cache` records the limit and actual
+retained bytes, double plus mixed action count, trial image count,
+conjugations, panel requests, uploads and corresponding coefficient
+bytes. `unshared_bytes` counts what the previous traversal would
+request for the same actions. These counts exclude other arrays
+and transfer overhead. On NumPy they count the corresponding copies.
+With the cache option the benchmark first computes an independent
+uncached double action, excluded from its timings and counters.
+The warm-up includes any first uploads. Compare both warm-up and
+repeated times when choosing a budget for a short solve.
 
 ### Timing the projection tiles
 

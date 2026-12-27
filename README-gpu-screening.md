@@ -25,6 +25,9 @@ For a conventional static directory or a change to the model, use
 to take only trial vectors from an old inverse and recompute the
 residuals with the specified response. [Benchmark the projection tiles](README-probe-eps.md#timing-the-projection-tiles)
 to choose an initial band count per GEMM independently of the FFT batch.
+To reuse wave-function transfers between time directions and across
+iterations, try [the optional wave cache](README-probe-eps.md#reusing-wave-functions)
+with `--state-cache-mib 0` for streaming or a positive storage limit.
 For increasing band limits,
 [reuse the static band sum](README-band-scan.md) and compute just the
 additional transitions. To [generate more empty states](README-qe-extend.md)

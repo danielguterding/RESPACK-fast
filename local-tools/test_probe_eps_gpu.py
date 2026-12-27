@@ -255,7 +255,8 @@ def dense_check(small, large, interior, program, xp, panels):
         doc = probe.run(small, mesh, 2.71, program, contrast=contrast, iterations=3, goal_meV=1.e-7,
                         source_tolerance=1.e-8, dielectric_columns=cols, batch=3, field_batch=3 if restart else 1,
                         gcr=restart, final_batch=3 if restart else 0, gemm_batch=7 if restart else 0,
-                        sweep=[2.19], xp=xp, gcr_single=mixed)
+                        sweep=[2.19], xp=xp, gcr_single=mixed, state_cache_mib=1 if mixed else None)
+        assert all(('state_cache' in block) == mixed for block in doc['blocks'])
         assert doc.get('gcr_single', False) is mixed
         images = 0
         assert doc['gemm_batch'] == (7 if restart else 0)
@@ -369,6 +370,67 @@ def check_refinement(low, helper, xp):
     print('GCR refined both endpoints of a perturbed equal-cutoff comparison', flush=True)
 
 
+def partial_cache(xp):
+    """Use a strict subset of the available occupied and virtual panels."""
+    from types import SimpleNamespace
+    from static_response import StateCache
+    gen = np.random.default_rng(413)
+    # A 256 KiB panel and a 384 KiB panel. An initial band belongs
+    # to both index ranges but must have independent storage.
+    frames = []
+    for ng in (8192, 12288):
+        x = gen.normal(size=(6, ng))+1j*gen.normal(size=(6, ng))
+        x.flags.writeable = False
+        frames.append((range(ng), x))
+    model = SimpleNamespace(n=6, skip=1, occ=2, ids=np.array([0, 1, 1]), states=frames)
+    cache = StateCache(model, 2, 1, xp)
+    assert len(cache.keep) == 4
+    for use_single in (True, False):
+        for j, (_, x) in enumerate(frames):
+            initial = cache.panel(('initial', j, 0, 2), x[:2], 1)
+            for start in range(1, 6, 2):
+                block = x[start:start+2]
+                key = ('final', j, start, start+len(block))
+                slot = cache.panel(key, block, -1, single=use_single)
+                dtype = np.complex64 if use_single and key not in cache.keep else np.complex128
+                assert slot[1].dtype == dtype
+                assert np.array_equal(w4.host(xp, slot[1]), block.conj().astype(dtype))
+                assert np.array_equal(w4.host(xp, initial[1]), x[:2])
+    report = cache.report()
+    assert report['retained_bytes'] == 1 << 20 and report['uploads'] == 12
+
+
+def check_cache(model, index, program, xp, yz, action, floor):
+    """Compare every cached product with independent streamed actions."""
+    # Several final panels per representative and one incomplete panel.
+    for mib in (0, 1):
+        op = Response(model, index, 1.64, (10, 10, 10), 2, program, None, xp,
+                      final_batch=3, field_batch=3, gemm_batch=4, state_cache_mib=mib)
+        before = [x.copy() for _, x in model.states]
+        for mixed in (True, False, True, False):
+            if mixed:
+                other = op.trial_image(yz, 0)
+            else:
+                other, a = op.apply(yz, 0)
+                assert abs(a-floor) <= 1.e-13
+            assert float(xp.max(abs(action-other))) < (1.e-5 if mixed else 1.e-12)
+        for (_, data), old in zip(model.states, before):
+            assert np.array_equal(data, old)
+        stats = op.cache.report()
+        step = op.final_batch
+        panels = (model.n-model.skip+step-1)//step
+        assert stats['actions'] == 4 and stats['trial_images'] == 2 and stats['conjugations'] > 0
+        assert stats['uploaded_bytes'] < stats['unshared_bytes']
+        assert stats['retained_bytes'] <= stats['limit_bytes'] == mib << 20
+        assert stats['panel_requests'] == 4*panels*(len(model.zone)+len(op.groups))
+        if mib:
+            assert stats['uploads'] == stats['retained_panels'] == len(model.states)*(panels+1)
+            assert stats['uploaded_bytes'] == stats['retained_bytes']
+        else:
+            assert stats['uploads'] == 4*panels*(len(model.zone)+len(model.states))
+            assert stats['retained_bytes'] == stats['retained_panels'] == 0
+
+
 def check_matrices(root, program, xp):
     """Use every column of each independently computed inverse and its adjoint."""
     model = Model(root, [3]*3)
@@ -376,7 +438,8 @@ def check_matrices(root, program, xp):
     for i, star in enumerate(model.stars):
         op = Response(model, i, 1.64, (10, 10, 10), 3, program, None, xp)
         if i == 0:
-            for bad in (dict(field_batch=0), dict(gemm_batch=-1), dict(gemm_batch=2.5)):
+            for bad in (dict(field_batch=0), dict(gemm_batch=-1), dict(gemm_batch=2.5),
+                        dict(state_cache_mib=-1), dict(state_cache_mib=True), dict(state_cache_mib=.5)):
                 try:
                     Response(model, i, 1.64, (10, 10, 10), 3, program, None, xp, **bad)
                 except ValueError:
@@ -394,6 +457,8 @@ def check_matrices(root, program, xp):
             inv = w4.inverse(replace(star, blocks=[f]), xp)
             yz = xp.hstack((inv, inv.conj().T))
             action, floor = op.apply(yz, axis)
+            if axis == 0 and i in (0, 1):
+                check_cache(model, i, program, xp, yz, action, floor)
             for batch, count, fft, gemm in ((3, 0, 3, 3), (3, 4, 2, 3), (len(inv)+1, 4, 2, 7)):
                 op.field_batch, op.final_batch, op.batch, op.gemm_batch = batch, count, fft, gemm
                 other, a = op.apply(yz, axis)
@@ -429,6 +494,7 @@ def main():
     else:
         xp = np
     check_forms()
+    partial_cache(xp)
     check_sweep(xp)
     check_gcr(xp)
     for key in list(os.environ):
