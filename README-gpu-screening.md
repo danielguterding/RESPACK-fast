@@ -27,6 +27,7 @@ update only transitions touching partially occupied bands. The
 computes a shift for the requested electron count.
 For band-cRPA with a nonlocal potential, [read external velocity
 matrix elements](README-velocity.md) for the zero-momentum response.
+For norm-conserving QE inputs, [generate the table on CPU or GPU](README-velocity.md#generating-velocities-from-quantum-espresso).
 If the kinetic scan is already complete, [update only the three
 Gamma inverses](README-velocity.md#updating-a-saved-kinetic-calculation).
 For a saved kinetic tensor, [project the change directly](README-velocity.md#compact-update-of-the-interaction)

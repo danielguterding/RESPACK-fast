@@ -37,9 +37,124 @@ are unchanged. This input differs from the old, inactive
 `dat.MAT_NLr_rNL` format.
 
 The table must be computed separately for the actual wave functions
-and potential. This interface does not differentiate a pseudopotential.
-PAW or ultrasoft calculations may require further terms. Check the
-formula for your Hamiltonian before using the option.
+and potential. For a scalar QE calculation see the optional exporter
+below. Other Hamiltonians may require additional terms.
+
+## Generating velocities from Quantum ESPRESSO
+
+For scalar, nonmagnetic LDA or GGA with norm-conserving pseudopotentials,
+`qe_nc_beta` evaluates the projectors using your QE installation, then
+`qe_velocity.py` computes both tables in FP64 with NumPy or CuPy. The
+exporter is a standalone QE postprocessor. The RESPACK build requires
+no QE libraries. Use complex orbitals, an unshifted **k** mesh and a
+single MPI rank for the exporter. Gamma-only real orbitals, ultrasoft
+and PAW overlap derivatives, spinors, hybrid functionals, meta-GGA,
+Hubbard corrections and other additional nonlocal terms are outside
+this implementation.
+
+### Build and run
+
+The optional build script targets GNU Fortran and a CPU, static
+CMake installation of QE with `include/qe` and `lib`. Use the same
+compiler, MPI and numerical libraries as `pw.x`. For a build with
+system OpenBLAS and FFTW, run from the source checkout
+
+```bash
+export QE=/path/to/qe-install
+export MPIFC=mpifort
+mkdir -p build
+util/qe2respack/build_nc_beta.sh "$QE" build/qe_nc_beta \
+    -lopenblas -lfftw3_omp -lfftw3
+export QE_BETA="$PWD/build/qe_nc_beta"
+```
+
+The script also picks up static MBD, ScaLAPACK, OpenBLAS and FFTW
+archives inside `$QE/lib` if present. In that case omit corresponding
+system libraries. Adapt the extra link flags to your QE build. For
+other toolchains link [qe_nc_beta.f90](util/qe2respack/qe_nc_beta.f90)
+as a QE PP executable. Native little-endian 32-bit integers and 64-bit
+reals are required. The Python utility is installed with RESPACK.
+
+Start in a directory with `dir-wfn` from `qe2respack.py` and use the
+same NSCF save directory, structure, pseudopotentials and potential.
+Here `$OUTDIR/$PREFIX.save` is the QE save directory. The numbers are
+an example for an eight-band semiconductor with four occupied bands.
+
+```bash
+export OUTDIR=/absolute/path/to/qe/output
+export PREFIX=silicon
+mkdir nc
+(cd nc && ln -s ../dir-wfn . && "$QE_BETA" "$PREFIX" "$OUTDIR" > export.log)
+qe_velocity.py . nc velocities --mesh 3 3 3 --initial 4 --bands 8 --cupy
+export RESPACK_VELOCITY_FILE="$PWD/velocities/velocity.bin"
+```
+
+Check the export finished with `JOB DONE.`. Omit `--cupy` to run on
+the CPU. Choose `--initial` large enough to cover every occupied and
+partially occupied band at every **k**. It may exceed the number used.
+If `--bands` is absent all final bands in `dat.wfn` are projected.
+`--final-batch` (default 1024, at least `--initial`) limits uploaded
+wave functions. `--projector-batch` (default 128) limits the number
+of atomic projectors expanded simultaneously. One **k** point of the
+output table is held in host memory. Reuse the compact files for more
+bands only if the Hamiltonian, points and ordered plane-wave lists are
+unchanged. Always regenerate the velocity table for new eigenvectors.
+
+The exporter checks the cell and matches every ordered **G** vector
+to the QE basis. It stores one unphased projector per species and
+channel, a real coupling block per atom and all fractional positions.
+It reconstructs each undisplaced projector against QE to within
+$10^{-10}$. The projection checks the cell, **k**, all **G** labels,
+couplings, normalization, step doubling and Hermiticity. It hashes
+all inputs again before publishing `velocity.bin`. Archive the
+`velocity.json` hashes with the QE input, save directory, UPFs,
+executable versions and export log. Equal cell and basis alone
+cannot identify the underlying potential.
+
+### Derivative and validation
+
+For an atom $a$, let $\beta_a$ be the plane-wave by projector matrix
+and $D_a$ its QE coupling in Ry. At fixed reciprocal labels,
+
+$$
+ \partial_\alpha V_{\rm NL}=\tfrac12\sum_a
+ [(\partial_\alpha\beta_a)D_a\beta_a^\dagger+
+ \beta_aD_a(\partial_\alpha\beta_a)^\dagger].
+$$
+
+The prefactor converts Ry to Ha. The derivative of the common
+atomic phase $\exp(-i\boldsymbol k\cdot\boldsymbol\tau_a)$ cancels
+between the two terms. Differentiate the remaining species functions
+using QE's `init_us_2` at Cartesian offsets $\pm h$ and $\pm 2h$, with
+$h=5\times10^{-5}$ inverse bohr. Restore the undisplaced atom phases
+and project in the input Bloch gauge. Combine the two central
+derivatives as $(4d_h-d_{2h})/3$. The recorded step changes are
+numerical checks. They do not bound pseudopotential or model error.
+
+Run the complex, two-species test with
+`python3 local-tools/test_qe_velocity.py`, optionally with `--cupy`.
+The end-to-end test below uses a small silicon fixture and a UPF
+already available in a local QE source tree. No pseudopotential
+is distributed here. Set `QE_SRC` to that source tree.
+
+```bash
+util/qe2respack/build_nc_beta.sh "$QE" build/check_nc_beta --test \
+    -lopenblas -lfftw3_omp -lfftw3
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+python3 local-tools/test_si_velocity.py \
+    --pw "$QE/bin/pw.x" --pseudo "$QE_SRC/EPW/examples/sic/pp/Si.pz-vbc.UPF" \
+    --exporter build/qe_nc_beta --check build/check_nc_beta \
+    --program build/src/chiqw/calc_chiqw --launcher 'mpirun -np 2 --bind-to none'
+```
+
+The independent `check_nc_beta` evaluates QE's full `h_psi` at a
+different step and subtracts the diagonal **k** term. On CPU with QE
+7.4 and 7.6, all 768 components agreed within $7.5\times10^{-10}$ in
+atomic units. With an artificial exclusion window, updating the three
+Gamma inverses and reusing all finite momenta agreed with a fresh
+two-rank `calc_chiqw` run within $2.3\times10^{-16}$ across six
+dielectric blocks. The fixture tests conventions and arithmetic.
+It is too small for quantitative silicon predictions.
 
 ## File layout, version 1
 
