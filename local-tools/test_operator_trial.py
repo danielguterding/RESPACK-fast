@@ -99,7 +99,7 @@ def check(root, args, external, xp):
     old, low, hi = (form(p) for p in (src, root/'ten/b10', root/'high/b10'))
     assert abs(old[0, 0]-low[0, 0]) > 1.e-6
     kwargs = dict(operator_spec=spec, velocity=vel, iterations=4, gcr=3, field_batch=3,
-                  final_batch=3, batch=3, dielectric_columns=4, goal_meV=1.e-8, xp=xp)
+                  final_batch=3, batch=2, gemm_batch=3, dielectric_columns=4, goal_meV=1.e-8, xp=xp)
     rejected(lambda: probe.run(src, [3]*3, 1.64, args.weights, q=1, **kwargs), 'reconstruction error')
     kwargs['source_tolerance'] = 1.
     for cut, ref in [(1.64, low), (2.71, hi)]:

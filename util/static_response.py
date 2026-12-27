@@ -296,7 +296,8 @@ def negative_cost(weight, invg, optical, initial, final, xp):
 class Response:
     """Apply the dielectric and its adjoint in a single pass over occupied states."""
 
-    def __init__(self, model, iq, cutoff, shape, batch, program, scratch, xp, *, field_batch=1, final_batch=0):
+    def __init__(self, model, iq, cutoff, shape, batch, program, scratch, xp, *, field_batch=1, final_batch=0,
+                 gemm_batch=0):
         self.model, self.iq, self.xp = model, iq, xp
         self.shape = tuple(map(int, shape))
         self.batch = batch
@@ -304,6 +305,8 @@ class Response:
         self.field_batch = field_batch
         require(type(final_batch) is int and final_batch >= 0, 'Invalid final-band batch')
         self.final_batch = final_batch
+        require(type(gemm_batch) is int and gemm_batch >= 0, 'Invalid GEMM batch')
+        self.gemm_batch = gemm_batch or batch
         require(0 <= iq < len(model.stars) and batch > 0 and len(self.shape) == 3 and min(self.shape) > 0,
                 'Invalid momentum or grid')
         star = model.stars[iq]
@@ -354,6 +357,49 @@ class Response:
         keep = abs(gap) > m.parameters[0]
         return xp.where(keep, kinetic/xp.where(keep, gap, 1.), 0.)
 
+    def initial(self, rows, phase, index):
+        """Cache one GEMM tile of initial states. FFT plans stay at --batch."""
+        if len(rows) <= self.batch:
+            return normalized_fft(rows*phase, index, self.shape, self.xp)
+        tile = self.xp.empty((len(rows), *self.shape), dtype=self.xp.complex128)
+        for start in range(0, len(rows), self.batch):
+            sl = slice(start, start+self.batch)
+            tile[sl] = normalized_fft(rows[sl]*phase, index, self.shape, self.xp)
+        return tile
+
+    def sources(self, left, pot, ib, pb):
+        """Gather FFT products in field-major order, conjugated for the first GEMM."""
+        xp = self.xp
+        tile = None
+        if len(left) > self.batch:
+            tile = xp.empty((len(pot), len(left), len(pb)), dtype=xp.complex128)
+        for start in range(0, len(left), self.batch):
+            sl = slice(start, start+self.batch)
+            count = len(pot)*len(left[sl])
+            source = (left[None, sl]*pot[:, None]).reshape((count, *self.shape))
+            rhs = xp.fft.fftn(source, axes=(1, 2, 3)).reshape(count, -1)
+            del source
+            data = rhs[:, ib]*pb.conj()/prod(self.shape)
+            del rhs
+            data.imag *= -1.
+            if tile is None:
+                return data
+            tile[:, sl] = data.reshape(len(pot), -1, len(pb))
+            del data
+        return tile.reshape(-1, len(pb))
+
+    def accumulate(self, total, output, left, ib, pb):
+        """Keep the back projection packed until its inverse FFT tile is needed."""
+        for start in range(0, len(left), self.batch):
+            sl = slice(start, start+self.batch)
+            data = (output[:, sl]*pb).reshape(-1, len(pb))
+            right = normalized_fft(data, ib, self.shape, self.xp)
+            del data
+            right = right.reshape((len(total), *left[sl].shape))
+            right *= left[sl].conj()
+            total += right.sum(axis=1, dtype=self.xp.complex128)
+            del right
+
     def apply(self, yz, axis):
         """Columns 0:t use A and t:2t use A*. Return the actions and a lower bound for Re A."""
         xp, m = self.xp, self.model
@@ -388,9 +434,9 @@ class Response:
             opt = self.optical(axis, k, a, occ, virtual, first) if self.gamma else None
             loss += negative_cost(w, self.invg, opt, occ, virtual, xp)
             weight = xp.asarray(w)
-            for start in range(0, m.occ, self.batch):
-                sl = slice(start, min(start+self.batch, m.occ))
-                left = normalized_fft(occ[sl]*pa, ia, self.shape, xp)
+            for start in range(0, m.occ, self.gemm_batch):
+                sl = slice(start, min(start+self.gemm_batch, m.occ))
+                left = self.initial(occ[sl], pa, ia)
                 for col in range(0, nc, self.field_batch):
                     # Group fields before both large virtual-band GEMMs. An
                     # arbitrary tile can cross the primal/adjoint boundary.
@@ -398,12 +444,8 @@ class Response:
                     group = slice(col, stop)
                     size = stop-col
                     rows = size*len(left)
-                    source = (left[None]*pot[group, None]).reshape((rows, *self.shape))
-                    rhs = xp.fft.fftn(source, axes=(1, 2, 3)).reshape(rows, -1)
-                    del source
-                    src = rhs[:, ib]*pb.conj()/prod(self.shape)
-                    del rhs
-                    amp = (src.conj()@virtual.T).conj().reshape(size, len(left), -1)
+                    src = self.sources(left, pot[group], ib, pb)
+                    amp = (src@virtual.T).conj().reshape(size, len(left), -1)
                     del src
                     if self.gamma:
                         amp += yz[self.zero, group, None, None]*opt[sl]
@@ -414,12 +456,10 @@ class Response:
                         amp[split:] *= weight[sl].conj()
                     if self.gamma:
                         head[group] += xp.sum(opt[sl].conj()*amp, axis=(1, 2), dtype=xp.complex128)
-                    right = normalized_fft((amp.reshape(rows, -1)@virtual)*pb, ib, self.shape, xp)
+                    projected = (amp.reshape(rows, -1)@virtual).reshape(size, len(left), -1)
                     del amp
-                    right = right.reshape((size, *left.shape))
-                    right *= left.conj()
-                    total[group] += right.sum(axis=1, dtype=xp.complex128)
-                    del right
+                    self.accumulate(total[group], projected, left, ib, pb)
+                    del projected
                 del left
             del occ, opt, weight
         del virtual, pot

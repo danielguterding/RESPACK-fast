@@ -100,7 +100,7 @@ def comparison(low, high, helper, folder, xp):
     assert abs(x[0, 3]) > 1.e-6 and np.max(abs(y-x)) > 1.e-5
     for iterations in (0, 3):
         data = sub.run(low, [3]*3, 2.71, helper, basis, iterations=iterations, goal_meV=1.e-7,
-                       field_batch=5, batch=3, stream_orbitals=bool(iterations),
+                       field_batch=5, batch=2, gemm_batch=3, stream_orbitals=bool(iterations),
                        dielectric_columns=4 if iterations else 0, gcr=iterations, xp=xp)
         np.testing.assert_allclose(data['bare_eV'], v, atol=1.e-11, rtol=0.)
         np.testing.assert_allclose(data['saved_eV'], x, atol=1.e-11, rtol=0.)
@@ -113,7 +113,9 @@ def comparison(low, high, helper, folder, xp):
     # A single density and the equal-cutoff case exercise the compact
     # source with a zero-charge basis. This subrun only covers Gamma.
     np.save(basis, c[3:])
-    part = sub.run(low, [3]*3, 1.64, helper, basis, q=1, field_batch=3, final_batch=2, xp=xp)
+    part = sub.run(low, [3]*3, 1.64, helper, basis, q=1, field_batch=3, final_batch=2,
+                   batch=1, gemm_batch=7, xp=xp)
+    assert part['gemm_batch'] == 7
     assert not part['complete'] and part['charges'] == [0.]
     verify(part['change'], np.zeros((1, 1)))
 

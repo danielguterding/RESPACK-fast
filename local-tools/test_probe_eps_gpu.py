@@ -233,7 +233,9 @@ def dense_check(small, large, interior, program, xp, panels):
         cols = panels if contrast else 0
         doc = probe.run(small, mesh, 2.71, program, contrast=contrast, iterations=3, goal_meV=1.e-7,
                         source_tolerance=1.e-8, dielectric_columns=cols, batch=3, field_batch=3 if restart else 1,
-                        gcr=restart, final_batch=3 if restart else 0, sweep=[2.19], xp=xp)
+                        gcr=restart, final_batch=3 if restart else 0, gemm_batch=7 if restart else 0,
+                        sweep=[2.19], xp=xp)
+        assert doc['gemm_batch'] == (7 if restart else 0)
         for block in doc['blocks']:
             for row in block['directions']:
                 steps = [v['step'] for v in row['trace']]
@@ -344,23 +346,30 @@ def check_matrices(root, program, xp):
     for i, star in enumerate(model.stars):
         op = Response(model, i, 1.64, (10, 10, 10), 3, program, None, xp)
         if i == 0:
-            try:
-                Response(model, i, 1.64, (10, 10, 10), 3, program, None, xp, field_batch=0)
-            except ValueError:
-                pass
-            else:
-                raise AssertionError('Accepted empty field tiles')
+            for bad in (dict(field_batch=0), dict(gemm_batch=-1), dict(gemm_batch=2.5)):
+                try:
+                    Response(model, i, 1.64, (10, 10, 10), 3, program, None, xp, **bad)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError('Accepted invalid tile size')
+            from benchmark_response import measure
+            op.field_batch = 3
+            rows = measure(op, 0, [3, 5], 2)
+            assert op.gemm_batch == 3 and [r['gemm_batch'] for r in rows] == [3, 5]
+            assert rows[0]['projection_pairs'] == 2*rows[1]['projection_pairs']
+            op.field_batch = 1
         for axis, f in enumerate(star.blocks):
             inv = w4.inverse(replace(star, blocks=[f]), xp)
             yz = xp.hstack((inv, inv.conj().T))
             action, floor = op.apply(yz, axis)
-            for batch, count in ((3, 0), (len(inv)+1, 4)):
-                op.field_batch, op.final_batch = batch, count
+            for batch, count, fft, gemm in ((3, 0, 3, 3), (3, 4, 2, 3), (len(inv)+1, 4, 2, 7)):
+                op.field_batch, op.final_batch, op.batch, op.gemm_batch = batch, count, fft, gemm
                 other, a = op.apply(yz, axis)
                 diff = float(xp.max(abs(action-other)))
                 if a < floor-1.e-13 or diff > 1.e-12:
                     raise ArithmeticError(f'Projection batch {batch} changed an action by {diff}')
-            op.field_batch, op.final_batch = 1, 0
+            op.field_batch, op.final_batch, op.batch, op.gemm_batch = 1, 0, 3, 3
             error = float(xp.max(abs(action-xp.hstack([xp.eye(len(inv))]*2))))
             worst = max(worst, error)
             if error > 1.e-9:

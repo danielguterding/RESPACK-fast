@@ -23,7 +23,8 @@ real mixtures](README-probe-eps.md#several-densities-and-all-their-cross-terms).
 For a conventional static directory or a change to the model, use
 [`--operator-spec`](README-probe-eps.md#using-an-existing-inverse-for-a-different-operator)
 to take only trial vectors from an old inverse and recompute the
-residuals with the specified response.
+residuals with the specified response. [Benchmark the projection tiles](README-probe-eps.md#timing-the-projection-tiles)
+to choose an initial band count per GEMM independently of the FFT batch.
 For increasing band limits,
 [reuse the static band sum](README-band-scan.md) and compute just the
 additional transitions. To [generate more empty states](README-qe-extend.md)

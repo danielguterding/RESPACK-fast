@@ -378,7 +378,7 @@ def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0, cuts=Non
 
 def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, iterations=3,
         density_matrix=None, stream_orbitals=False,
-        goal_meV=.01, source_tolerance=1.e-5, batch=16, field_batch=1, final_batch=0, scratch=None, velocity=None,
+        goal_meV=.01, source_tolerance=1.e-5, batch=16, field_batch=1, final_batch=0, gemm_batch=0, scratch=None, velocity=None,
         dielectric_columns=0, gcr=0, sweep=None, all_products=False, extend_density=False, xp=np,
         tail_edge_ry=None, tail_audit=None, tail_qe=None, tail_steps=0, tail_variance=False, operator_spec=None):
     tic = time.perf_counter()
@@ -396,6 +396,7 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
     require(type(iterations) is int and 0 <= iterations
             and 0 <= goal_meV < np.inf and 0 <= source_tolerance < np.inf
             and type(batch) is int and batch > 0 and type(field_batch) is int and field_batch > 0
+            and type(gemm_batch) is int and gemm_batch >= 0
             and type(final_batch) is int and final_batch >= 0
             and dielectric_columns >= 0 and type(gcr) is int and gcr >= 0,
             'Invalid cutoff, iteration or memory parameters')
@@ -435,7 +436,7 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
         star = model.stars[iq]
         view = model if support is None else support.extend(model, iq)
         op = Response(view, iq, cutoff if support is None else np.inf, grid, batch, command, scratch, xp,
-                      field_batch=field_batch, final_batch=final_batch)
+                      field_batch=field_batch, final_batch=final_batch, gemm_batch=gemm_batch)
         meta = {}
         if support is None:
             bare, x, scales = fields(model, iq, op, rho, shape, charge)
@@ -477,7 +478,7 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
                 complete=q is None, mesh=model.mesh.tolist(), grid=list(grid), backend=xp.__name__,
                 source_sha256=model.fingerprints, weights_sha256=identity,
                 probe_sha256=digest(Path(__file__)), action_sha256=digest(Path(__file__).with_name('static_response.py')),
-                batch=batch, field_batch=field_batch, final_batch=final_batch,
+                batch=batch, field_batch=field_batch, final_batch=final_batch, gemm_batch=gemm_batch,
                 gcr_restart=gcr, max_updates=iterations, dielectric_columns=dielectric_columns,
                 bands=model.n, occupied=model.occ, source_Ry=model.source_cutoff,
                 target_Ry=float(cutoff) if support is None else None,
@@ -516,6 +517,8 @@ def main():
     parser.add_argument('--source-tolerance', type=float, default=1.e-5, help='Small inverse residual test')
     parser.add_argument('--batch', type=int, default=16, help='Initial bands per FFT batch')
     parser.add_argument('--field-batch', type=int, default=1, help='Fields per transition projection and FFT tile')
+    parser.add_argument('--gemm-batch', type=int, default=0,
+                        help='Initial bands per pair of matrix products, 0 to use --batch')
     parser.add_argument('--final-batch', type=int, default=0, help='Maximum final bands on device, 0 for all')
     parser.add_argument('--dielectric-columns', type=int, default=0, help='Stream the small inverse in panels')
     parser.add_argument('--weights', default='calc_chiqw_weights', help='Path or program name of the weight helper')
@@ -543,6 +546,7 @@ def main():
               density_matrix=args.density_matrix, stream_orbitals=args.stream_orbitals,
               q=args.q, iterations=args.iterations, goal_meV=args.goal_mev, source_tolerance=args.source_tolerance,
               batch=args.batch, field_batch=args.field_batch, final_batch=args.final_batch,
+              gemm_batch=args.gemm_batch,
               scratch=args.scratch, velocity=args.velocity, operator_spec=args.operator_spec,
               dielectric_columns=args.dielectric_columns, gcr=args.gcr, sweep=args.sweep,
               all_products=args.all_products, extend_density=args.extend_density, xp=xp,

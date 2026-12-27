@@ -231,7 +231,7 @@ def interval(c, e):
 
 
 def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.01, source_tolerance=1.e-5,
-        batch=16, field_batch=1, final_batch=0, scratch=None, velocity=None, stream_orbitals=False,
+        batch=16, field_batch=1, final_batch=0, gemm_batch=0, scratch=None, velocity=None, stream_orbitals=False,
         dielectric_columns=0, gcr=3, xp=np, tail_edge_ry=None, tail_audit=None, tail_qe=None, tail_steps=0, tail_variance=False,
         all_products=False, extend_density=False, operator_spec=None):
     tic = time.perf_counter()
@@ -247,6 +247,7 @@ def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.0
     require(type(iterations) is int and iterations >= 0
             and 0 <= goal_meV < np.inf and 0 <= source_tolerance < np.inf
             and type(batch) is int and batch > 0 and type(field_batch) is int and field_batch > 0
+            and type(gemm_batch) is int and gemm_batch >= 0
             and type(final_batch) is int and final_batch >= 0 and type(gcr) is int and gcr >= 0
             and type(dielectric_columns) is int and dielectric_columns >= 0, 'Invalid probe settings')
     command = Path(program).resolve(strict=True)
@@ -280,7 +281,7 @@ def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.0
         star = model.stars[iq]
         view = model if support is None else support.extend(model, iq)
         op = Response(view, iq, cutoff if support is None else np.inf, grid, batch, command, scratch, xp,
-                      field_batch=field_batch, final_batch=final_batch)
+                      field_batch=field_batch, final_batch=final_batch, gemm_batch=gemm_batch)
         part, x = fields(op, rho, charges, offset=offsets.get(iq),
                          original=model if support is not None and not extend_density else None)
         meta = {}
@@ -326,7 +327,7 @@ def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.0
                              ('probe_subspace', 'probe_eps_gpu', 'static_response', 'calc_w4_gpu')},
                 dimension=d, charges=charges.tolist(), external_overlap_error=overlap,
                 bands=model.n, occupied=model.occ, source_Ry=model.source_cutoff, target_Ry=float(cutoff) if support is None else None,
-                batch=batch, field_batch=field_batch, final_batch=final_batch, gcr_restart=gcr,
+                batch=batch, field_batch=field_batch, final_batch=final_batch, gemm_batch=gemm_batch, gcr_restart=gcr,
                 dielectric_columns=dielectric_columns, streamed_orbitals=stream_orbitals,
                 max_updates=iterations, goal_meV=goal_meV, goal_reached=bool(change['half_width_meV'] <= goal_meV),
                 blocks=blocks, bare_eV=bare.tolist(), saved_eV=(bare+old).tolist(),
@@ -354,6 +355,8 @@ def main():
     parser.add_argument('--source-tolerance', type=float, default=1.e-5)
     parser.add_argument('--batch', type=int, default=16)
     parser.add_argument('--field-batch', type=int, default=1)
+    parser.add_argument('--gemm-batch', type=int, default=0,
+                        help='Initial bands per pair of matrix products, 0 to use --batch')
     parser.add_argument('--final-batch', type=int, default=0)
     parser.add_argument('--dielectric-columns', type=int, default=0)
     parser.add_argument('--weights', default='calc_chiqw_weights')

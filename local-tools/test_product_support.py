@@ -126,7 +126,7 @@ def matrix_test(base, small, high, fixed, helper, xp):
     value = form(source['W'])
     for extend, reference in ((False, fixed), (True, high)):
         data = sub.run(small, [3]*3, None, helper, basis, all_products=True, extend_density=extend,
-                       iterations=6, gcr=3, goal_meV=1.e-6, field_batch=4, batch=3,
+                       iterations=6, gcr=3, goal_meV=1.e-6, field_batch=4, batch=3, gemm_batch=5,
                        tail_edge_ry=2.3, stream_orbitals=extend, xp=xp)
         target = w4.run(reference, [3]*3, xp=np)
         actual = form(target['W'])

@@ -629,7 +629,7 @@ reaching the requested half-width.
 
 ## Tiling the dielectric action
 
-Three independent settings control the working arrays on the device.
+Four independent settings control the working arrays on the device.
 Use the defaults first on small jobs. For example, to share projection
 work across four fields while keeping at most 1024 final states
 resident, add `--batch 12 --field-batch 4 --final-batch 1024`.
@@ -637,15 +637,33 @@ resident, add `--batch 12 --field-batch 4 --final-batch 1024`.
 | Setting | Default | Effect |
 | --- | ---: | --- |
 | `--batch` | 16 | Initial states transformed together |
+| `--gemm-batch` | 0 | Initial states per pair of projections, zero uses `--batch` |
 | `--field-batch` | 1 | Columns transformed and projected in one pair of complex GEMMs |
 | `--final-batch` | 0 | Maximum rows of the final-state wave table on the device, with zero meaning all |
 
-For $B$ initial states and $F$ fields, both projections use up to
-$BF$ products in one matrix multiply. A tile can straddle the
-primal and adjoint fields. It conjugates the weights only for the
-adjoint columns. A larger `--field-batch` can reduce repeated reads
-of the final-state coefficients at the cost of more FFT workspace.
-Keeping $BF$ fixed controls the size of these temporary products.
+By default the initial FFT and matrix multiplication use the same
+tile. To reduce repeated access to the large final table, try
+`--batch 8 --gemm-batch 64 --field-batch 3`. For $B$ initial states
+per GEMM and $F$ fields, gather up to $BF$ products in field-major
+order. Perform one pair of complex matrix products and recover
+the output in FFT tiles again. Fields can straddle the primal and
+adjoint groups. Only the adjoint columns use conjugated weights.
+
+For $N_i$ initial states and $N_c$ fields including adjoints, each
+momentum and final-state panel needs
+$\lceil N_i/B\rceil\lceil N_c/F\rceil$ pairs of projections.
+For example, at 292 initial states the initial-state factor falls
+from 37 to 5 when $B$ increases from 8 to 64. FFT arithmetic,
+transition count and final-state uploads stay the same. This is a
+count of matrix products. Elapsed time also depends on the FFTs,
+the BLAS implementation, the transfers and the device.
+
+For $N_r$ real-space grid points, the cached initial functions
+occupy $16 B N_r$ bytes. A packed input or output tile occupies
+$16 BF N_G$ bytes. The two packed tiles are used in sequence.
+Also allow space for FFT tiles, intermediate arrays, amplitudes,
+the FFT workspace and the final wave table. Start small and keep
+`--batch` low if FFT plans consume too much memory.
 
 For $N_G$ plane waves, the complex double precision final-state
 table uses $16 N_G \min(N_\mathrm{final},N_\mathrm{tile})$ bytes
@@ -658,6 +676,29 @@ initial-state transforms for each panel. Use a large enough panel
 to limit this extra work. No transitions are dropped. Negative
 weight estimates use a separate maximum wave norm per panel, so
 the lower estimate for the Hermitian part can increase slightly.
+
+### Timing the projection tiles
+
+The [action benchmark](local-tools/benchmark_response.py) reads the
+same scan checkpoint or `--operator-spec` as the probes. For example,
+use a nonoptical point and three fields per sign with
+
+```bash
+python3 local-tools/benchmark_response.py scan/b800 timing.json \
+    --mesh 3 3 3 --q 2 --columns 3 --batch 8 --field-batch 3 \
+    --gemm-batch 32 64 128 --rounds 2 --weights build/cpu/src/chiqw/calc_chiqw_weights
+```
+
+Supply `--velocity` for a checkpoint with external velocity. Use
+`--numpy` for CPU or omit it for CuPy. The first size is always
+the FFT batch. Each size starts with a separate warm-up. Timings
+include wave uploads in the action and synchronized computation,
+excluding model setup, weights, validation of the returned values
+and densities. The benchmark checks the relative change of the
+full response minus identity and the independent bilinear adjoint
+identity on the same random complex fields at every size. Use this
+to choose a tile on the target device. A successful timing run
+does not measure screening convergence.
 
 ## Limits, resources and verification
 
