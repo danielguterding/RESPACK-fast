@@ -54,6 +54,7 @@
       rewind(100) 
       read(100,*) nsymq 
       read(100,*) nnp
+      if (nnp<=0) error stop 'Invalid symmetry denominator'
       allocate(rg(3,3,nsymq));rg=0
       allocate(pg(3,nsymq));pg=0
       allocate(rginv(3,3,nsymq));rginv(:,:,:)=0.0d0 
@@ -679,7 +680,7 @@
            iop=numrotq(iq)
            packtmp(:,:,:)=packingq(:,:,:,iqir) 
            call make_eps(NTG,NTGQ,ne,trsq(iq),NGQ_eps(iq),LG0(1,1,iq), 
-     +     RWq(1,iq),rginv(1,1,iop),pg(1,iop),Lq1,Lq2,Lq3,
+     +     RWq(1,iq),rginv(1,1,iop),pg(1,iop),nnp,Lq1,Lq2,Lq3,
      +     packtmp(-Lq1,-Lq2,-Lq3),epsirr(1,1,1,iqir),epsmk(1,1,1)) 
 !--
 !$OMP PARALLEL PRIVATE(ip,iw,jw,jp,kw,lw,SUM_CMPX,igL,jgL)
@@ -797,7 +798,7 @@
            iop=numrotq(iq)
            packtmp(:,:,:)=packingq(:,:,:,iqir) 
            call make_eps(NTG,NTGQ,ne,trsq(iq),NGQ_eps(iq),LG0(1,1,iq), 
-     +     RWq(1,iq),rginv(1,1,iop),pg(1,iop),Lq1,Lq2,Lq3,
+     +     RWq(1,iq),rginv(1,1,iop),pg(1,iop),nnp,Lq1,Lq2,Lq3,
      +     packtmp(-Lq1,-Lq2,-Lq3),epsirr(1,1,1,iqir),epsmk(1,1,1)) 
 !head-eff(Louie)
            qsz=(6.0D0*(pi**2)/dble(NTQ)/dble(VOLUME))**(1.0D0/3.0D0)  

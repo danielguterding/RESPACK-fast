@@ -229,96 +229,62 @@
       END 
 !--
       subroutine make_eps(NTG,NTGQ,ne,itrs,NG,LGtmp,RWtmp,rginvtmp,
-     + pgtmp,L1,L2,L3,packtmp,epsirr,epsmk) 
-      implicit none 
-      integer::NTG,NTGQ,itrs,NG,ne,L1,L2,L3 
-      integer::LGtmp(3,NTG) 
-      integer::RWtmp(3) 
-      real(8)::rginvtmp(3,3) 
-      integer::pgtmp(3) 
-      integer::packtmp(-L1:L1,-L2:L2,-L3:L3) 
-      complex(4)::epsirr(NTGQ,NTGQ,ne) 
-      real(8)::phase 
-      complex(8)::pf1,pf2 
-      complex(4)::epsmk(NTGQ,NTGQ,ne) 
-      integer::ig,jg,i1,i2,i3,j1,j2,j3,k1,k2,k3,iig,jjg 
-!--
-      real(8),parameter::pi=dacos(-1.0d0)
-      real(8),parameter::tpi=2.0d0*pi 
-      complex(8),parameter::ci=(0.0D0,1.0D0) 
-!--
-      epsmk(:,:,:)=0.0d0 
-      select case(itrs) 
-      case(1)!=== not time-reversal ===!      
-      do ig=1,NG 
-       i1=LGtmp(1,ig); j1=LGtmp(2,ig); k1=LGtmp(3,ig) 
-       i2=i1+RWtmp(1); j2=j1+RWtmp(2); k2=k1+RWtmp(3) 
-       i3=int(rginvtmp(1,1))*i2+int(rginvtmp(1,2))*j2 
-     +   +int(rginvtmp(1,3))*k2 
-       j3=int(rginvtmp(2,1))*i2+int(rginvtmp(2,2))*j2 
-     +   +int(rginvtmp(2,3))*k2 
-       k3=int(rginvtmp(3,1))*i2+int(rginvtmp(3,2))*j2 
-     +   +int(rginvtmp(3,3))*k2 
-       iig=packtmp(i3,j3,k3) 
-       phase=tpi*(dble(i1)*dble(pgtmp(1))
-     +           +dble(j1)*dble(pgtmp(2))
-     +           +dble(k1)*dble(pgtmp(3))) 
-       pf1=exp(-ci*phase) 
-       do jg=1,NG 
-        i1=LGtmp(1,jg); j1=LGtmp(2,jg); k1=LGtmp(3,jg) 
-        i2=i1+RWtmp(1); j2=j1+RWtmp(2); k2=k1+RWtmp(3) 
-        i3=int(rginvtmp(1,1))*i2+int(rginvtmp(1,2))*j2 
-     +    +int(rginvtmp(1,3))*k2 
-        j3=int(rginvtmp(2,1))*i2+int(rginvtmp(2,2))*j2 
-     +    +int(rginvtmp(2,3))*k2 
-        k3=int(rginvtmp(3,1))*i2+int(rginvtmp(3,2))*j2 
-     +    +int(rginvtmp(3,3))*k2 
-        jjg=packtmp(i3,j3,k3) 
-        phase=tpi*(dble(i1)*dble(pgtmp(1))
-     +            +dble(j1)*dble(pgtmp(2))
-     +            +dble(k1)*dble(pgtmp(3))) 
-        pf2=exp(ci*phase) 
-!       write(6,'(a,x,2i5)') 'iig jjg',iig,jjg  
-        epsmk(ig,jg,:)=epsirr(iig,jjg,:)*pf1*pf2 
-       enddo!jg 
-      enddo!ig 
-      case(-1)!=== time-reversal ===!      
-      do ig=1,NG 
-       i1=-LGtmp(1,ig); j1=-LGtmp(2,ig); k1=-LGtmp(3,ig) 
-       i2=i1+RWtmp(1); j2=j1+RWtmp(2); k2=k1+RWtmp(3) 
-       i3=int(rginvtmp(1,1))*i2+int(rginvtmp(1,2))*j2 
-     +   +int(rginvtmp(1,3))*k2 
-       j3=int(rginvtmp(2,1))*i2+int(rginvtmp(2,2))*j2 
-     +   +int(rginvtmp(2,3))*k2 
-       k3=int(rginvtmp(3,1))*i2+int(rginvtmp(3,2))*j2 
-     +   +int(rginvtmp(3,3))*k2 
-       iig=packtmp(i3,j3,k3) 
-       phase=tpi*(dble(i1)*dble(pgtmp(1))
-     +           +dble(j1)*dble(pgtmp(2))
-     +           +dble(k1)*dble(pgtmp(3))) 
-       pf1=exp(-ci*phase) 
-       do jg=1,NG 
-        i1=-LGtmp(1,jg); j1=-LGtmp(2,jg); k1=-LGtmp(3,jg) 
-        i2=i1+RWtmp(1); j2=j1+RWtmp(2); k2=k1+RWtmp(3) 
-        i3=int(rginvtmp(1,1))*i2+int(rginvtmp(1,2))*j2 
-     +    +int(rginvtmp(1,3))*k2 
-        j3=int(rginvtmp(2,1))*i2+int(rginvtmp(2,2))*j2 
-     +    +int(rginvtmp(2,3))*k2 
-        k3=int(rginvtmp(3,1))*i2+int(rginvtmp(3,2))*j2 
-     +    +int(rginvtmp(3,3))*k2 
-        jjg=packtmp(i3,j3,k3) 
-        phase=tpi*(dble(i1)*dble(pgtmp(1))
-     +            +dble(j1)*dble(pgtmp(2))
-     +            +dble(k1)*dble(pgtmp(3))) 
-        pf2=exp(ci*phase) 
-        epsmk(ig,jg,:)=epsirr(jjg,iig,:)*pf1*pf2 
-       enddo!jg 
-      enddo!ig 
-      end select 
-!     write(6,*)'finish make_eps'
-!--
-      return 
-      end 
+     + pgtmp,nnp,L1,L2,L3,packtmp,epsirr,epsmk)
+      use iso_fortran_env, only: int64
+      implicit none
+      integer,intent(in)::NTG,NTGQ,itrs,NG,ne,L1,L2,L3,nnp
+      integer,intent(in)::LGtmp(3,NTG),RWtmp(3),pgtmp(3)
+      real(8),intent(in)::rginvtmp(3,3)
+      integer,intent(in)::packtmp(-L1:L1,-L2:L2,-L3:L3)
+      complex(4),intent(in)::epsirr(NTGQ,NTGQ,ne)
+      complex(4),intent(out)::epsmk(NTGQ,NTGQ,ne)
+      integer::ig,jg,ie,g(3),h(3),rot(3,3),mapped(NG)
+      integer(int64)::numer
+      complex(8)::phase(NG)
+      real(8),parameter::tpi=2.0d0*dacos(-1.0d0)
+      complex(8),parameter::ci=(0.0d0,1.0d0)
+
+      if (abs(itrs)/=1.or.nnp<=0) error stop 'Invalid symmetry'
+      rot=nint(rginvtmp)
+      if (maxval(abs(rginvtmp-rot))>1.0d-8)
+     + error stop 'Nonintegral reciprocal rotation'
+!     Each leg uses the positive star vector, before time reversal.
+!     Only the index lookup needs the common reciprocal rewind.
+      do ig=1,NG
+       g=itrs*LGtmp(:,ig)
+       h=matmul(rot,g+RWtmp)
+       if (any(abs(h)>(/L1,L2,L3/)))
+     +  error stop 'Rotated G lies outside packing grid'
+       mapped(ig)=packtmp(h(1),h(2),h(3))
+       if (mapped(ig)<1.or.mapped(ig)>NG)
+     +  error stop 'Missing G in irreducible dielectric shell'
+       numer=modulo(dot_product(int(g,int64),int(pgtmp,int64)),
+     +              int(nnp,int64))
+       if (numer==0) then
+        phase(ig)=1.0d0
+       else if (2*numer==nnp) then
+        phase(ig)=-1.0d0
+       else
+        phase(ig)=exp(-ci*tpi*dble(numer)/dble(nnp))
+       endif
+      enddo
+!     Time reversal transposes the representative block. Both
+!     branches use the same conjugate pair of translation phases.
+      epsmk=0.0d0
+      do ie=1,ne
+       do jg=1,NG
+        do ig=1,NG
+         if (itrs==1) then
+          epsmk(ig,jg,ie)=epsirr(mapped(ig),mapped(jg),ie)
+     +                   *phase(ig)*conjg(phase(jg))
+         else
+          epsmk(ig,jg,ie)=epsirr(mapped(jg),mapped(ig),ie)
+     +                   *phase(ig)*conjg(phase(jg))
+         endif
+        enddo
+       enddo
+      enddo
+      end
 !--
       SUBROUTINE OUTER_PRODUCT(vec_x,vec_y,vec_z)
       implicit none 

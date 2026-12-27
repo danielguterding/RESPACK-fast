@@ -3,6 +3,9 @@
 The `gpu-screening` branch adds independent options to the
 [GPU build](README-gpu.md). They default to off. Existing inputs, output
 records and the default CPU and GPU precision choices are unchanged.
+The separate [native `calc_w4` symmetry correction](README-w4-gpu.md#native-four-index-symmetry-correction)
+is always active when that executable is rebuilt. It affects dielectric
+stars that use fractional translations.
 
 For the static origin-cell interaction tensor, see the separate
 [GPU four-index utility](README-w4-gpu.md). It can use the dielectric

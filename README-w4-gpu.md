@@ -354,11 +354,31 @@ receive conjugate phases. The left phase is
 $\exp(-2\pi i G_{\rm pos}\cdot p/\mathrm{nnp})$ with $G_{\rm pos}$
 after rotation and reciprocal rewind, before sign reversal.
 A reversed star uses the transpose of the dielectric block.
-This follows `src/calc_int/calc_int_sub.F`. In the parent version
-of `src/calc_w4/calc_intW4_sub.F`, `make_eps` omits the divisor
-`nnp`. For nonsymmorphic structures that routine can disagree with
-the pair program and this utility. The legacy executable remains
-available unchanged.
+This follows `src/calc_int/calc_int_sub.F`.
+
+### Native four-index symmetry correction
+
+The parent version of `src/calc_w4/calc_intW4_sub.F` omits the divisor
+`nnp` in `make_eps`. It evaluates the translation phase at an integer
+number of turns. This branch also corrects the native `calc_w4` program.
+It computes the index and phase once per reciprocal vector and uses the
+same pair of factors at every frequency. Rebuild the program and repeat
+the contraction for structures whose stars use fractional translations.
+The correction uses the existing dielectric and Wannier files.
+
+```bash
+cmake --build build/cpu --target calc_w4
+OMP_NUM_THREADS=1 python3 local-tools/test_native_w4.py build/cpu/src/calc_w4/calc_w4
+```
+
+The test compares all 81 printed entries of each real tensor for a
+three-orbital static example with complex nonsymmetric dielectric
+matrices, direct and time-reversed rotations and denominators 1, 2
+and 3. It deliberately matches the native FFT grid, including its
+possible aliasing. This checks the symmetry transformation separately
+from grid convergence. Allow for the native program's single-precision
+dielectric storage and decimal output when comparing against this
+utility.
 
 Run `python3 local-tools/test_w4_gpu.py` without any input data or
 GPU. The tests compare every tensor entry of a synthetic system with
