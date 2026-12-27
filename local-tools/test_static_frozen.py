@@ -68,7 +68,10 @@ def main():
         if name.startswith('RESPACK_'):
             del os.environ[name]
     if args.gpu:
-        os.environ['RESPACK_GPU_HEAD'] = '1'
+        # Direct and incremental GEMMs use different reduction trees.
+        # The double-precision tolerance requires the GPU backend itself
+        # to use FP64 in addition to the CPU input precision flags.
+        os.environ.update(RESPACK_GPU_HEAD='1', RESPACK_GPU_GEMM='fp64')
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
         origin = root/'states'
@@ -85,6 +88,10 @@ def main():
         scan.run(origin, zero, program, launcher, root/'scan', [8, 10])
         direct(origin, root/'zero', program, launcher, zero)
         path = root/'scan/b10'
+        if args.gpu:
+            for log in (root/'zero/log', root/'scan/b8/log.chiqw', path/'log.chiqw'):
+                if 'RESPACK_GPU_GEMM=fp64' not in log.read_text(errors='replace'):
+                    raise AssertionError(f'No FP64 screening in {log}')
         compare(root/'zero', path, 1.e-10)
         matrices(path, helper, xp)
         os.environ['RESPACK_STATIC_MOMENTS'] = '1'
