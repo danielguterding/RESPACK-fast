@@ -484,7 +484,7 @@
       enddo 
       enddo 
 !---
-      call invZGE(NG_for_eps,eps_rpa(1,1)) 
+      call tnn_inv(NG_for_eps,eps_rpa(1,1)) 
 !---
       write(6,*)'calc eps_rpa_inv'
       write(6,*)' ' 
@@ -602,7 +602,7 @@
 !       enddo 
 !      enddo 
 !---
-      call invZGE(NG_for_eps,eps_rpa(1,1)) 
+      call tnn_inv(NG_for_eps,eps_rpa(1,1)) 
 !---
       write(6,*)'calc eps_rpa_inv_q=0'
       write(6,*)' ' 

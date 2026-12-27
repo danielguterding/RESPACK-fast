@@ -184,7 +184,7 @@ contains
       if (rc /= 0) then
         write(6,*) 'chi_gpu_init failed, code ', rc; stop
       end if
-      if (verbose) write(6,'(a)') ' chi_fast: GPU path (pair densities and chi0 on the GPU, single-precision GEMM blocks)'
+      if (verbose) write(6,'(a)') ' chi_fast: GPU path (pair densities and chi0 on the GPU, see tnn_chi_dp for double GEMM)'
     end if
   end subroutine chi_fast_init
 

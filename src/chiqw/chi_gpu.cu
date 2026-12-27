@@ -1035,6 +1035,8 @@ static int gemm_mp(const zc *W, int ldw, const zc *At, int rows, int kc) {
 // phase C for the rows row0 .. row0+nrw-1 of the tile (0-based): W(ldw, nen) and (q=0) V(ldw, 3) on the host,
 // the pair densities of these rows on the device; kc = rows per CGEMM block. The tile can be processed in
 // several row ranges (chi_fast.f90 overlaps the weights of the next range with this one).
+extern "C" void tnn_chi_dp(cublasHandle_t, cudaStream_t, int, int, int,
+                           const zc*, const zc*, zc*);
 extern "C" int chi_gpu_gemm(const zc *Wh, const zc *Vh, int kc, int ldw, int row0, int nrw) {
   const int NG = g.NG, nen = g.nen, rows = nrw;
   const zc *At = g.At + (size_t)NG * row0, *W = Wh + row0, *V = Vh + row0;
@@ -1048,7 +1050,11 @@ extern "C" int chi_gpu_gemm(const zc *Wh, const zc *Vh, int kc, int ldw, int row
   if (ensure(&g.W, &g.W_cap, nW)) return -1;
   CK(cudaMemcpy2DAsync(g.W, (size_t)rows * sizeof(zc), W, (size_t)ldw * sizeof(zc), (size_t)rows * sizeof(zc), nen,
                        cudaMemcpyHostToDevice, g.st));
-  if (g.gemm_mp) {
+  if (getenv("TNN_FULL_DP")) {
+    static bool first = true;
+    if (first) { fprintf(stdout, "tnn_chi_dp active\n"); first = false; }
+    tnn_chi_dp(g.blas, g.st, NG, rows, nen, At, g.W, g.chi);
+  } else  if (g.gemm_mp) {
     if (gemm_mp(W, ldw, At, rows, kc)) return -1;
   } else {
     if (ensure(&g.A4, &g.A4_cap, nA)) return -1;
