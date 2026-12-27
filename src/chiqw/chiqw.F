@@ -999,9 +999,7 @@
       endif 
       !--
       N_occ=N_docc+N_pocc
-      N_vir=N_uocc+N_pocc
-      call tnn_begin(N_CALC_BAND,N_occ,N_docc,N_vir,nen,
-     + flg_cRPA_band,num_of_comm,WindowInside(1))  
+      N_vir=N_uocc+N_pocc  
       if(myrank_glb.eq.MPI_io_rank)then 
        write(6,*)'N_occ=',N_occ 
        write(6,*)'N_vir=',N_vir  
@@ -1371,9 +1369,7 @@
        write(6,*)'bandmin(eV)=',minval(band_min(1:N_CALC_BAND))*au 
       endif 
       allocate(em(nen));em(:)=0.0d0 
-      call gen_grid(nen,emax,em(1))
-      if(abs(em(1))>0.d0)error stop 'require zero frequency'
- 
+      call gen_grid(nen,emax,em(1)) 
       if(myrank_glb.eq.0)then!master  
        write(6,*) 
        write(6,*)'==============='
@@ -1715,8 +1711,6 @@
         write(6,*) 'qnum=',qnum
         write(6,'(a,2f9.2)')' fork: time (s) chi / reduce',
      +   tfk(1)-tfk(0),tfk(2)-tfk(1)
-        call tnn_collect(iq,NG_for_eps,1,N_CALC_BAND,
-     +   pchiqw(1,1,1))
         call eps_post_q(pchiqw,NTG,NG_for_eps,nen,LG0(1,1,iq),
      +   q1,q2,q3,b1,b2,b3,tpi,VOLUME,qnum,
      +   file_num_eps_base_start,file_num_eps_start,
@@ -2209,9 +2203,6 @@
 !output 
       call eps_post_wait()!fork: no CHDIR while m_eps_async writes
       if(myrank.eq.0)then 
-       if(N_INTRA/=0)error stop 'nonzero intraband term'
-       call tnn_collect(iq,NG_for_eps,3,N_CALC_BAND,
-     +  chiqwgm(1,1,1,1))
        chiqwgm(:,:,:,:)=chiqwgm(:,:,:,:)/VOLUME 
 !--
 !wpl calc 20130308 
