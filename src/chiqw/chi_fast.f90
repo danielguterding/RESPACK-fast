@@ -1039,7 +1039,6 @@ contains
             end do
             if (.not. ieee_is_finite(err) .or. err > 1.d-10) error stop 'TNN q=0 discrepancy'
             if (verbose) write(6,'(a,i5,a,es12.4)') ' tnn_head: k=', ik, ' sample error=', err
-            call tnn_velocity(ik,ikir,trs(ik),nti,ntj,ti,tj,off_v,off_o,head_sum,verbose,wf_sp)
           !$omp parallel do schedule(dynamic,16)
           do lp = 1, np
             block
@@ -1053,7 +1052,6 @@ contains
               del = E_VIR(ib, numirr(ikq)) - E_OCC(jb, numirr(ik))
               if (abs(del) < delt) del = delt
               nlvm(:) = MAT_NL(:, ib + off_v, jb + off_o, numirr(ik))
-              if(any(abs(nlvm)>0.d0)) error stop 'duplicate nonlocal term'
               vm(:) = -zimag*(vm(:) - nlvm(:))/del
               do ix = 1, 3
                 V(row, ix) = vm(ix)
