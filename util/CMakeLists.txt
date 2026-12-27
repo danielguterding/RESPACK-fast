@@ -2,9 +2,10 @@
 install(PROGRAMS qe2respack/qe2respack.py transfer_analysis/tr.py
         calc_w4_gpu.py reduce_eps_gpu.py scan_bands.py tetra_shift.py
         probe_eps_gpu.py probe_subspace.py band_envelope.py update_velocity.py
-        project_velocity.py qe_velocity.py qe_extend_bands.py
+        project_velocity.py qe_velocity.py qe_extend_bands.py qe_band_count.py
         DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES nc_ritz.py nc_operator.py product_support.py static_response.py
+install(FILES nc_ritz.py nc_operator.py nc_counts.py nc_complement.py nc_audit.py
+        product_support.py static_response.py
         passive_response.py DESTINATION ${CMAKE_INSTALL_BINDIR})
 if(RESPACK_BUILD_XTAPP)
   add_subdirectory(xtapp2respack)

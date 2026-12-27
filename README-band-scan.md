@@ -10,7 +10,9 @@ points use [the two-inverse test](#bounding-every-intermediate-band-count).
 
 For a spectrum that is too short, you can [add empty bands at fixed
 QE potential](README-qe-extend.md) and continue this scan with the
-checked prefix. This is optional and restricted to scalar NC inputs.
+checked prefix. An optional [independent level count](README-qe-count.md)
+can exclude missing states below selected cuts. Both utilities require
+scalar norm-conserving inputs.
 
 ## Example
 

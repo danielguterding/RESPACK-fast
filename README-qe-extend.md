@@ -144,7 +144,9 @@ matrix has some eigenvalue within its residual norm of its Rayleigh
 quotient. Disjoint intervals here distinguish two approximate levels.
 **Small residuals and a separated edge cannot rule out a missing lower
 level.** An independent diagonalization or an eigenvalue count is
-needed for that stronger conclusion. The floating-point checks also
+needed for that stronger conclusion. The optional [level count](README-qe-count.md)
+checks the actual complement and supplies thresholds for multiple
+shorter prefixes of the same calculation. The floating-point checks also
 do not establish convergence of a dielectric matrix or of an exchange
 coupling.
 
