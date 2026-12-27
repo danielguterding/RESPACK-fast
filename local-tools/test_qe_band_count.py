@@ -34,6 +34,39 @@ def verify_intervals(folder, src, matrices):
     return counts.tolist()
 
 
+def extrema():
+    """Exercise ties, uneven level counts, empty windows and long common tails."""
+    from qe_excitation import UNIT, joint_bounds
+    rng = np.random.default_rng(9607)
+    for k in (1, 2, 6):
+        for center in (-UNIT, 0, UNIT):
+            n, m = 7, 250
+            levels = np.sort(rng.integers(-100, 101, size=(k, m)), axis=1)+center
+            sums = levels.min(0)+levels.max(0)
+
+            def counts(x, upper):
+                values = (levels <= x) if upper else (levels < x)
+                return (n+values.sum(axis=1)).tolist()
+
+            for low, common, high in ((-72, 10, 65), (18, 12, 21), (-100, 0, 0),
+                                      (-120, 115, 115), (125, 122, 129), (-200, -133, -128)):
+                limits = dict(start=center+low, common=center+common, end=center+high)
+                r = joint_bounds(n, n+m, limits, counts)
+                start = r['first']-n-1
+                assert (sums[start:] > 2*limits['start']).all()
+                assert (sums[r['last_possible']-n:] > 2*limits['end']).all()
+                if r['guaranteed_pass']:
+                    left, right = r['guaranteed_pass']
+                    assert left == r['first'] and left <= right
+                    assert (sums[start:right-n] < 2*limits['common']).all()
+                admit = r['admitted_minimum_at_most_Ry']
+                if admit is not None:
+                    assert (sums[levels.min(0) <= UNIT*admit] < 2*limits['common']).all()
+                reject = r['rejected_maximum_at_least_Ry']
+                if reject is not None:
+                    assert (sums[levels.max(0) >= UNIT*reject] > 2*limits['end']).all()
+
+
 def verify_window(src, matrices, parts, xp, initial=3):
     """Compare to explicitly ordered eigenvalues of each compressed Hamiltonian."""
     from qe_excitation import window
@@ -52,11 +85,33 @@ def verify_window(src, matrices, parts, xp, initial=3):
         c = window(src, initial, cutoff, parts, fourier=True, xp=xp)
         passed = gaps < 2*cutoff/27.21151
         assert c['last_possible'] <= b['last_possible'] <= a['last_possible']
-        for info in (a, b, c):
+        variants = [a, b, c]
+        if cutoff in (8., 80., 200.):
+            for audit in (None, parts):
+                both = window(src, initial, cutoff, audit, midpoint=True)
+                variants.append(both)
+                assert both['last_possible'] <= (a if audit is None else b)['last_possible']
+        if cutoff == 80:
+            both = window(src, initial, cutoff, parts, fourier=True, xp=xp, midpoint=True)
+            variants.append(both)
+            assert both['last_possible'] <= c['last_possible']
+            print('MIDPOINT', src.n, both['guaranteed_pass'], both['last_possible'],
+                  both['midpoint']['admitted_minimum_at_most_Ry'],
+                  both['midpoint']['rejected_maximum_at_least_Ry'])
+        for info in variants:
             assert not passed[info['last_possible']-src.n:].any()
             if info['guaranteed_pass']:
                 i, j = info['guaranteed_pass']
                 assert src.n < i <= j <= info['common_dimension'] and passed[i-src.n-1:j-src.n].all()
+            if 'midpoint' in info:
+                extra = info['midpoint']
+                first = extra['first']-src.n-1
+                safe = extra['admitted_minimum_at_most_Ry']
+                if safe is not None:
+                    assert passed[first:][e.min(0)[first:] <= safe].all()
+                reject = extra['rejected_maximum_at_least_Ry']
+                if reject is not None:
+                    assert not passed[e.max(0) >= reject].any()
         if cutoff == 80:
             assert b['guaranteed_pass'] and b['proves_stop_before_dimension']
             print('WINDOW', src.n, b['guaranteed_pass'], b['last_possible'],
@@ -261,6 +316,7 @@ if __name__ == '__main__':
     else:
         xp = np
     integers()
+    extrema()
     variance_counts()
     trace_counts(xp)
     with tempfile.TemporaryDirectory() as tmp:

@@ -117,6 +117,48 @@ the two bounds and uses zero additional levels below the checked
 floor. No ordering among the retained states and extra states
 together is needed.
 
+## Using both extrema
+
+Add `--midpoint` to refine the three thresholds. The original
+`points` remain in the report. The top-level range and last
+candidate include this refinement. The `midpoint.witness` entries
+record two thresholds in integer ticks and both arrays of absolute
+counts. Fourier verification at many trial thresholds can take
+considerably longer than the three original tests.
+
+At any threshold $s\in\{a,b,t\}$, choose $x\le y$ with $x+y=2s$.
+Write $L_k,U_k$ for the bounds in **absolute** numbering at $k$,
+including the $n$ retained slots. For a common added label $j$,
+
+* $j\le\min(\max_k L_k(x),\min_k L_k(y))$ forces the minimum
+  energy below $x$ and the maximum below $y$. Its midpoint is
+  strictly below $s$. Use this at $b$.
+* $j>\max(\max_k U_k(x),\min_k U_k(y))$ forces the minimum
+  above $x$ and the maximum above $y$. Use this at $a$ for
+  `first` and at $t$ for `last_possible`.
+
+A second application gives sufficient energy tests even for labels
+outside the guaranteed range. Look for $\max_k U_k(x)\le\min_k L_k(y)$.
+Then a minimum at most $x$ forces a maximum strictly below $y$,
+and a maximum at least $y$ forces a minimum strictly above $x$.
+At $b$, a label at or above `first` passes for all initial bands
+if its minimum is at most `admitted_minimum_at_most_Ry`.
+At $t$ any added label whose maximum reaches
+`rejected_maximum_at_least_Ry` fails for all initial bands.
+A `null` value disables that test. These are one-way implications.
+The search need only find a valid split. No monotonicity of the
+numerical estimates is needed.
+
+Two further comparisons help. Raising the local potential pointwise
+provides a lower count by the min-max principle. Lowering it gives an
+upper count. The code clips at a sampled median rounded down and at
+that pivot plus $3/8$ Ry (capped at 256 Ry), respectively. It recomputes
+the integer statistics on **all** grid sites. The Fourier and frame
+checks use the original potential. For a frame with $x>h$ the largest
+eigenvalue of the two by two comparison with diagonal $h,x$ and
+coupling $u$ is at most $x+u^2/(x-h)$. Round the shift upward in
+ticks and use the smaller of this shift and $u$.
+
 ## Two counts without a diagonalization
 
 Write $H=T+F^*VF+BDB^*$ with the unitary inverse DFT $F$
@@ -215,9 +257,13 @@ QE 7.4 and 7.6 both gave the following CPU results.
 |---|---:|---:|
 | Integer count with point audits | 21 to 44 | 125 |
 | Including Fourier correlations | 21 to 44 | 106 |
+| Including `--midpoint` and Fourier correlations | 21 to 51 | 104 |
 | Explicit diagonalization | 21 to 66 | 78 |
 
 The common wave dimension is 169. The last row uses the actual
 midpoint test. The regression checks the predicted inclusions
 and exclusions for six excitation windows, separately for both
-the integer and Fourier bounds.
+the integer and Fourier bounds. It also checks the midpoint
+refinement with integer counts at 8, 80 and 200 eV and with
+Fourier correlations at 80 eV. Synthetic sorted levels check
+ties on both extrema and empty pass ranges.

@@ -231,7 +231,145 @@ def summary(n, rows):
                 points=rows)
 
 
-def window(src, occ, eV, audit=None, *, fourier=False, xp=np):
+def tilted_count(tables, stats, signs, n, clip, target, upper):
+    """Absolute per-point counts on the original band numbering.
+
+    Clip the real potential on the side that makes each count conservative.
+    A Fourier witness always uses the unmodified potential. The count of
+    the full operator at the shifted threshold is the one compared with
+    the clipped potential. No clipped potential enters the frame test.
+    """
+    result = []
+    for table, frame, field in tables:
+        size = len(table[0])
+        if frame is not None and target < frame['floor']:
+            result.append(n)
+            continue
+
+        def bound(x, use_field=True):
+            raw = count(table, stats, signs, x, upper, field if use_field else None)
+            changed = count(table, clip[upper], signs, x, upper)
+            return min(raw, changed) if upper else max(raw, changed)
+
+        if not upper:
+            value = max(n, bound(target))
+        elif frame is None:
+            value = min(size, n+bound(target))
+        else:
+            top = frame['top']
+            leak = frame['leakage']
+            # A two by two comparison replaces the linear price when
+            # target is strictly above the top of the original span.
+            gap = target-top
+            shift = leak if gap <= 0 else min(leak, (leak*leak+gap-1)//gap)
+            prior = bound(max(target, top)+shift)
+            require(n <= prior, 'Inconsistent retained energy or ranks')
+            value = min(prior, n+bound(target, False))
+        result.append(value)
+    return result
+
+
+def joint_bounds(n, size, edges, counts):
+    """Count from two extrema. All split coordinates are integer Ry ticks.
+
+    A search is only a way to propose useful split points. Even if the
+    guarded Fourier estimates are not monotone, each saved pair of
+    per-point bounds proves its own conclusion.
+    """
+    require(0 < n < size and set(edges) == {'start', 'common', 'end'}
+            and all(type(t) is int and abs(t) < 3500*UNIT for t in edges.values()),
+            'Invalid midpoint range')
+
+    def search(center, mode):
+        lo, hi = max(-3500*UNIT, 2*center-3500*UNIT), center
+        best = None
+
+        def attempt(x):
+            nonlocal best
+            y = 2*center-x
+            left = counts(x, mode != 'common')
+            right = counts(y, mode == 'cap')
+            require(left and len(left) == len(right) and min(left+right) >= n, 'Invalid spectral counts')
+            a, b = max(left), min(right)
+            if mode == 'common':
+                score = min(a, b)
+            elif mode == 'cap':
+                score = -max(a, b)
+            elif a <= b:
+                score = x
+            else:
+                return False
+            if best is None or score > best[0]:
+                best = (score, dict(x=x, y=y, left=left, right=right))
+            return a <= b
+
+        if not attempt(hi) and attempt(lo):
+            while hi-lo > 1:
+                mid = (lo+hi)//2
+                if attempt(mid):
+                    lo = mid
+                else:
+                    hi = mid
+        return None if best is None else best[1]
+
+    low = search(edges['start'], 'cap')
+    common = search(edges['common'], 'common')
+    end = search(edges['end'], 'cap')
+    admit = search(edges['common'], 'pair')
+    exclude = search(edges['end'], 'pair')
+    first = max(max(low['left']), min(low['right']))+1
+    last = min(max(common['left']), min(common['right']), size)
+    cap = min(max(max(end['left']), min(end['right'])), size)
+    require(n < first and n <= last and n <= cap and (first > last or last <= cap),
+            'Inconsistent midpoint bounds')
+    return dict(first=first, guaranteed_pass=[first, last] if first <= last else None,
+                last_possible=cap, proves_stop_before_dimension=cap < size,
+                admitted_minimum_at_most_Ry=None if admit is None else admit['x']/UNIT,
+                rejected_maximum_at_least_Ry=None if exclude is None else exclude['y']/UNIT,
+                witness=dict(start=low, common=common, end=end, admit=admit, exclude=exclude))
+
+
+def refine(doc, local, tables):
+    """Add an optional second pass, preserving the original per-point tests."""
+    from functools import lru_cache
+
+    n = doc['input_bands']
+    signs = doc['negative'], doc['positive']
+    # The median is only a heuristic. All actual grid values enter
+    # the clipped mean and variance, also on very large grids.
+    sample = local.ravel()[::max(1, local.size//65536)]
+    pivot = floor(float(np.median(sample))*UNIT)
+    ceiling = min(256*UNIT, pivot+3*UNIT//8)
+    clip = (statistics(np.maximum(local, pivot/UNIT)),
+            statistics(np.minimum(local, ceiling/UNIT)))
+
+    @lru_cache(maxsize=None)
+    def counts(t, upper):
+        estimates = tilted_count(tables, doc['local'], signs, n, clip, t, upper)
+        # Reuse the old comparisons at the original thresholds. A Fourier
+        # proposal need not be the best one at a new leakage shift.
+        for key in (('start', 'end') if upper else ('common',)):
+            if t == doc['thresholds'][key]:
+                adjust = int(key == 'start')
+                estimates = [(min if upper else max)(v, p[key]-adjust)
+                             for v, p in zip(estimates, doc['points'])]
+        return estimates
+
+    extra = joint_bounds(n, doc['common_dimension'], doc['thresholds'], counts)
+    extra.update(lower_clip_tick=pivot, upper_clip_tick=ceiling, lower_stats=clip[0], upper_stats=clip[1])
+    doc['midpoint'] = extra
+    # Combine only ranges starting at a proven lower edge. The 'first'
+    # field belongs to the energy witness even when no complete range
+    # of labels is guaranteed.
+    old, new = doc['guaranteed_pass'], extra['guaranteed_pass']
+    if old:
+        require(new and new[0] <= old[0] and new[1] >= old[1], 'Lost an existing common range')
+    require(extra['last_possible'] <= doc['last_possible'], 'Lost the previous upper bound')
+    for key in ('guaranteed_pass', 'last_possible', 'proves_stop_before_dimension'):
+        doc[key] = extra[key]
+
+
+def window(src, occ, eV, audit=None, *, fourier=False, xp=np, midpoint=False):
     require(type(occ) is int and 1 <= occ <= src.n, 'Give the number of initial bands')
     require(0 < eV <= 30000 and np.max(np.abs(src.energy)) <= 512, 'Invalid cutoff or energies')
     evidence = [None]*src.nk
@@ -244,21 +382,27 @@ def window(src, occ, eV, audit=None, *, fourier=False, xp=np):
     field = Correlation(local, stats, xp) if fourier else None
     signs = ranks(atoms(src.folder/'atoms.bin', src.nk, src.cell).groups)
     edges = thresholds(src.energy[:, :occ], eV)
-    rows = []
+    rows, tables = [], []
     for k, (g, _) in enumerate(wave_rows(src.wave, src.sizes, src.n, 1), 1):
         p = point(src.folder, k, src.q[k-1], g, src.cell, local.shape, src.nk)
         info = evidence[k-1]
         frame = None if info is None else frame_limits(src.energy[k-1], info)
         trial = (field, p.fft) if fourier else None
-        record = point_bounds(ticks(p.kinetic), stats, signs, edges, src.n, frame, trial)
+        table = ticks(p.kinetic)
+        if midpoint:
+            tables.append((table, frame, trial))
+        record = point_bounds(table, stats, signs, edges, src.n, frame, trial)
         record.update(k=k, action_sha256=digest(src.folder/f'action{k}.bin'), audit=info)
         rows.append(record)
     require(len(rows) == src.nk, 'Incomplete grid')
-    return dict(scope='Fixed table, ordered complementary eigenstates, excitation filter only',
+    data = dict(scope='Fixed table, ordered complementary eigenstates, excitation filter only',
                 code_sha256=digest(Path(__file__)), inputs=src.common, initial_bands=occ,
                 fourier=xp.__name__ if fourier else None,
                 cutoff_eV=eV, thresholds=edges, local=stats, negative=signs[0], positive=signs[1],
                 **summary(src.n, rows))
+    if midpoint:
+        refine(data, local, tables)
+    return data
 
 
 def main():
@@ -269,6 +413,7 @@ def main():
     cli.add_argument('--initial', required=True, type=int, help='N_occ including partially occupied bands')
     cli.add_argument('--cutoff', required=True, type=float, help='Max_excitation_energy in eV')
     cli.add_argument('--audit', type=Path, nargs='+', help='qe_band_count.py point directories')
+    cli.add_argument('--midpoint', action='store_true', help='bound both extrema and give energy thresholds')
     cli.add_argument('--fourier', action='store_true', help='also trace the Fourier couplings')
     cli.add_argument('--cupy', action='store_true', help='use one GPU for --fourier')
     args = cli.parse_args()
@@ -279,12 +424,17 @@ def main():
     else:
         xp = np
     data = window(Source(args.root, args.folder), args.initial, args.cutoff, args.audit,
-                  fourier=args.fourier, xp=xp)
+                  fourier=args.fourier, xp=xp, midpoint=args.midpoint)
     with args.output.open('x') as f:
         json.dump(data, f, indent=2, allow_nan=False)
         f.write('\n')
     print('Passed for all initial bands', data['guaranteed_pass'])
     print('Upper limit on the last candidate', data['last_possible'])
+    if args.midpoint:
+        extra = data['midpoint']
+        print('From band', extra['first'], 'admit if the minimum is at most (Ry)',
+              extra['admitted_minimum_at_most_Ry'])
+        print('Reject if the maximum is at least (Ry)', extra['rejected_maximum_at_least_Ry'])
     if not data['proves_stop_before_dimension']:
         print('The upper limit reaches the common dimension. No early stop established.')
 
