@@ -293,6 +293,38 @@ same diagnostics for the smaller solve. `operator_passes` includes
 the checks. An iteration limit or loss of precision can prevent
 reaching the requested half-width.
 
+## Tiling the dielectric action
+
+Three independent settings control the working arrays on the device.
+Use the defaults first on small jobs. For example, to share projection
+work across four fields while keeping at most 1024 final states
+resident, add `--batch 12 --field-batch 4 --final-batch 1024`.
+
+| Setting | Default | Effect |
+| --- | ---: | --- |
+| `--batch` | 16 | Initial states transformed together |
+| `--field-batch` | 1 | Columns transformed and projected in one pair of complex GEMMs |
+| `--final-batch` | 0 | Maximum rows of the final-state wave table on the device, with zero meaning all |
+
+For $B$ initial states and $F$ fields, both projections use up to
+$BF$ products in one matrix multiply. A tile can straddle the
+primal and adjoint fields. It conjugates the weights only for the
+adjoint columns. A larger `--field-batch` can reduce repeated reads
+of the final-state coefficients at the cost of more FFT workspace.
+Keeping $BF$ fixed controls the size of these temporary products.
+
+For $N_G$ plane waves, the complex double precision final-state
+table uses $16 N_G \min(N_\mathrm{final},N_\mathrm{tile})$ bytes
+with a positive `--final-batch`. At 100000 plane waves, splitting
+4096 final states into groups of 1024 reduces this table from
+6.11 to 1.53 GiB, rounded up. This is only one part of device memory.
+The code reuses the same panel for all compatible star members,
+including their individual rotations and phases. It repeats
+initial-state transforms for each panel. Use a large enough panel
+to limit this extra work. No transitions are dropped. Negative
+weight estimates use a separate maximum wave norm per panel, so
+the lower estimate for the Hermitian part can increase slightly.
+
 ## Limits, resources and verification
 
 Use the single-frequency band-cRPA mode of `scan_bands.py`. The
@@ -326,7 +358,9 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
 
 Use `--cupy` to exercise the device actions. The test checks every
 column and its adjoint with translated symmetries, time reversal and
-shuffled wave rows. It also checks both intervals and their difference
+shuffled wave rows. It compares grouped fields and tiled final states
+to the ungrouped action, including a partial tile and a group spanning
+both signs of the complex weights. It also checks both intervals and their difference
 for a charge and a neutral contrast, including an external velocity
 table, a restarted band sum, streamed columns and the static series.
 A separate complex, nonnormal example with a singular preconditioner

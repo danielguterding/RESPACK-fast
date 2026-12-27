@@ -232,7 +232,8 @@ def dense_check(small, large, interior, program, xp, panels):
 
         cols = panels if contrast else 0
         doc = probe.run(small, mesh, 2.71, program, contrast=contrast, iterations=3, goal_meV=1.e-7,
-                        source_tolerance=1.e-8, dielectric_columns=cols, batch=3, gcr=restart, sweep=[2.19], xp=xp)
+                        source_tolerance=1.e-8, dielectric_columns=cols, batch=3, field_batch=3 if restart else 1,
+                        gcr=restart, final_batch=3 if restart else 0, sweep=[2.19], xp=xp)
         for block in doc['blocks']:
             for row in block['directions']:
                 steps = [v['step'] for v in row['trace']]
@@ -293,7 +294,8 @@ def check_density(small, large, helper, folder, xp):
         for stream, c in zip((True, False), matrices):
             np.save(path, c)
             doc = probe.run(small, [3]*3, 2.71, helper, density_matrix=path, stream_orbitals=stream,
-                            iterations=4, goal_meV=1.e-7, dielectric_columns=3, gcr=2, batch=3, xp=xp)
+                            iterations=4, goal_meV=1.e-7, dielectric_columns=3, gcr=2, batch=3,
+                            field_batch=3, final_batch=1, xp=xp)
 
             def form(t, z=c):
                 return np.einsum('ij,ijkl,kl', z, t, z).real
@@ -341,10 +343,24 @@ def check_matrices(root, program, xp):
     worst = 0.
     for i, star in enumerate(model.stars):
         op = Response(model, i, 1.64, (10, 10, 10), 3, program, None, xp)
+        if i == 0:
+            try:
+                Response(model, i, 1.64, (10, 10, 10), 3, program, None, xp, field_batch=0)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError('Accepted empty field tiles')
         for axis, f in enumerate(star.blocks):
             inv = w4.inverse(replace(star, blocks=[f]), xp)
             yz = xp.hstack((inv, inv.conj().T))
-            action, _ = op.apply(yz, axis)
+            action, floor = op.apply(yz, axis)
+            for batch, count in ((3, 0), (len(inv)+1, 4)):
+                op.field_batch, op.final_batch = batch, count
+                other, a = op.apply(yz, axis)
+                diff = float(xp.max(abs(action-other)))
+                if a < floor-1.e-13 or diff > 1.e-12:
+                    raise ArithmeticError(f'Projection batch {batch} changed an action by {diff}')
+            op.field_batch, op.final_batch = 1, 0
             error = float(xp.max(abs(action-xp.hstack([xp.eye(len(inv))]*2))))
             worst = max(worst, error)
             if error > 1.e-9:

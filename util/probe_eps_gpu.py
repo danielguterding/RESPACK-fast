@@ -362,7 +362,7 @@ def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0, cuts=Non
 
 def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, iterations=3,
         density_matrix=None, stream_orbitals=False,
-        goal_meV=.01, source_tolerance=1.e-5, batch=16, scratch=None, velocity=None,
+        goal_meV=.01, source_tolerance=1.e-5, batch=16, field_batch=1, final_batch=0, scratch=None, velocity=None,
         dielectric_columns=0, gcr=0, sweep=None, xp=np):
     tic = time.perf_counter()
     require(density_matrix is None or (orbital is None and contrast is None),
@@ -370,7 +370,9 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
     model = Model(root, mesh, velocity)
     require(model.source_cutoff <= cutoff <= model.maximum and type(iterations) is int and 0 <= iterations
             and 0 <= goal_meV < np.inf and 0 <= source_tolerance < np.inf
-            and batch > 0 and dielectric_columns >= 0 and type(gcr) is int and gcr >= 0,
+            and type(batch) is int and batch > 0 and type(field_batch) is int and field_batch > 0
+            and type(final_batch) is int and final_batch >= 0
+            and dielectric_columns >= 0 and type(gcr) is int and gcr >= 0,
             'Invalid cutoff, iteration or memory parameters')
     cuts = None if sweep is None else sweep_points(model.source_cutoff, cutoff, sweep)
     ids = list(range(len(model.stars))) if q is None else [q-1]
@@ -396,7 +398,8 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
     source_half_meV = half_meV = 0.
     for iq in ids:
         star = model.stars[iq]
-        op = Response(model, iq, cutoff, grid, batch, command, scratch, xp)
+        op = Response(model, iq, cutoff, grid, batch, command, scratch, xp,
+                      field_batch=field_batch, final_batch=final_batch)
         bare, x, scales = fields(model, iq, op, rho, shape, charge)
         directions = []
         total += bare
@@ -424,6 +427,7 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
                 complete=q is None, mesh=model.mesh.tolist(), grid=list(grid), backend=xp.__name__,
                 source_sha256=model.fingerprints, weights_sha256=identity,
                 probe_sha256=digest(Path(__file__)), action_sha256=digest(Path(__file__).with_name('static_response.py')),
+                batch=batch, field_batch=field_batch, final_batch=final_batch,
                 gcr_restart=gcr, max_updates=iterations, dielectric_columns=dielectric_columns,
                 bands=model.n, occupied=model.occ, source_Ry=model.source_cutoff, target_Ry=float(cutoff),
                 density_matrix_sha256=matrix_hash, charge=charge, streamed_orbitals=stream_orbitals,
@@ -454,6 +458,8 @@ def main():
     parser.add_argument('--goal-mev', type=float, default=.01, help='Numerical half-width target for the change in meV')
     parser.add_argument('--source-tolerance', type=float, default=1.e-5, help='Small inverse residual test')
     parser.add_argument('--batch', type=int, default=16, help='Initial bands per FFT batch')
+    parser.add_argument('--field-batch', type=int, default=1, help='Fields per transition projection and FFT tile')
+    parser.add_argument('--final-batch', type=int, default=0, help='Maximum final bands on device, 0 for all')
     parser.add_argument('--dielectric-columns', type=int, default=0, help='Stream the small inverse in panels')
     parser.add_argument('--weights', default='calc_chiqw_weights', help='Path or program name of the weight helper')
     parser.add_argument('--velocity', type=Path, help='Relocated external table with the same prefix')
@@ -470,7 +476,8 @@ def main():
     doc = run(args.source, args.mesh, args.cutoff, program, orbital=args.orbital, contrast=args.contrast,
               density_matrix=args.density_matrix, stream_orbitals=args.stream_orbitals,
               q=args.q, iterations=args.iterations, goal_meV=args.goal_mev, source_tolerance=args.source_tolerance,
-              batch=args.batch, scratch=args.scratch, velocity=args.velocity,
+              batch=args.batch, field_batch=args.field_batch, final_batch=args.final_batch,
+              scratch=args.scratch, velocity=args.velocity,
               dielectric_columns=args.dielectric_columns, gcr=args.gcr, sweep=args.sweep, xp=xp)
     text = json.dumps(doc, indent=2, allow_nan=False)
     with args.output.open('x') as out:

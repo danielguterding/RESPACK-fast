@@ -61,8 +61,8 @@ This example assumes the built executable is on `PATH`. It keeps the
 default mixed precision for the polarizability. For a precision check
 also set `RESPACK_GPU_GEMM=fp64` and use `fast_fft_sp=0` and
 `fast_wfn_sp=0` in `&param_chiqw`. The GEMM option alone leaves FFT
-and wave-function precision unchanged. Unset the four environment
-variables to restore the parent branch behaviour. For HIP, leave
+and wave-function precision unchanged. Unset the screening options in the table
+above to restore the parent branch settings. For HIP, leave
 `RESPACK_GPU_INVERSE` unset. The fused RDNA2 path avoids BLAS. The new
 head calculation requires a supported rocBLAS target and `blas` or
 `fp64` on those GPUs. An incompatible request stops with a diagnostic.

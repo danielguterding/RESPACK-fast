@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Matrix-free action of a scalar, static RESPACK band-cRPA dielectric."""
+from itertools import groupby
 from math import prod
 from pathlib import Path
 import hashlib
@@ -148,17 +149,19 @@ class Model:
                 and np.max(abs(self.rot@self.rot.transpose(0, 2, 1)-np.eye(3))) < 1.e-9,
                 'Inconsistent velocity star map')
 
-    def correction(self, k, axis, kinetic):
+    def correction(self, k, axis, kinetic, first):
         j = self.ids[k]
         data = np.memmap(self.velocity, mode='r', dtype='<c16', shape=(2, self.mvel, self.nvel, 3),
                          offset=20+80*len(self.ids)+96*self.mvel*self.nvel*int(j))
-        v = data[:, :self.occ, self.skip:self.n]@self.rot[k, axis]
+        last = first+kinetic.shape[1]
+        require(self.skip <= first < last <= self.n, 'Invalid velocity tile')
+        v = data[:, :self.occ, first:last]@self.rot[k, axis]
         if self.members[k].reversal < 0:
             v = v.conj()
         # The omitted intraband pairs have zero weight at Gamma.
-        i = np.arange(self.skip, self.occ)
+        i = np.arange(first, min(last, self.occ))
         mask = np.ones(kinetic.shape, bool)
-        mask[i, i-self.skip] = False
+        mask[i, i-first] = False
         require(np.isfinite(v).all() and np.all(abs(kinetic[mask]-v[0][mask]) < 1.e-9),
                 'Velocity file and wave functions have different gauges')
         return v[1]
@@ -231,10 +234,14 @@ def negative_cost(weight, invg, optical, initial, final, xp):
 class Response:
     """Apply the dielectric and its adjoint in a single pass over occupied states."""
 
-    def __init__(self, model, iq, cutoff, shape, batch, program, scratch, xp):
+    def __init__(self, model, iq, cutoff, shape, batch, program, scratch, xp, *, field_batch=1, final_batch=0):
         self.model, self.iq, self.xp = model, iq, xp
         self.shape = tuple(map(int, shape))
         self.batch = batch
+        require(type(field_batch) is int and field_batch > 0, 'Invalid field batch')
+        self.field_batch = field_batch
+        require(type(final_batch) is int and final_batch >= 0, 'Invalid final-band batch')
+        self.final_batch = final_batch
         require(0 <= iq < len(model.stars) and batch > 0 and len(self.shape) == 3 and min(self.shape) > 0,
                 'Invalid momentum or grid')
         star = model.stars[iq]
@@ -253,21 +260,35 @@ class Response:
         self.weights = model.weights(program, self.dest, self.gamma, scratch)
         require(np.isfinite(self.weights).all(), 'Nonfinite integration weights')
         self.scale = -8*np.pi/model.volume
-        self.order = sorted(range(len(model.zone)),
-                            key=lambda k: (model.ids[self.dest[k]], model.members[self.dest[k]].reversal))
+
+        def frame(k):
+            l = self.dest[k]
+            return model.ids[l], model.members[l].reversal
+
+        order = sorted(range(len(model.zone)), key=frame)
+        self.groups = [list(points) for _, points in groupby(order, key=frame)]
+
+    def batches(self):
+        """Visit the full star before evicting each final-band panel."""
+        step = self.final_batch or self.model.n
+        for points in self.groups:
+            for first in range(self.model.skip, self.model.n, step):
+                last = min(self.model.n, first+step)
+                for k in points:
+                    yield k, first, last
 
     def index(self, g):
         idx = indices(g, self.shape)
         require(len(np.unique(idx)) == len(idx), 'Aliased plane waves')
         return self.xp.asarray(idx)
 
-    def optical(self, axis, k, g, initial, final):
+    def optical(self, axis, k, g, initial, final, first):
         xp, m = self.xp, self.model
         kinetic = ((initial*xp.asarray(g@m.rec[:, axis])).conj()@final.T).conj()
         if m.velocity:
-            kinetic += xp.asarray(m.correction(k, axis, host(xp, kinetic)))
+            kinetic += xp.asarray(m.correction(k, axis, host(xp, kinetic), first))
         e = m.energy[m.ids[k]]
-        gap = xp.asarray(e[None, m.skip:]-e[:m.occ, None])
+        gap = xp.asarray(e[None, first:first+len(final)]-e[:m.occ, None])
         keep = abs(gap) > m.parameters[0]
         return xp.where(keep, kinetic/xp.where(keep, gap, 1.), 0.)
 
@@ -284,44 +305,59 @@ class Response:
         head = xp.zeros(nc, dtype=xp.complex128)
         loss = 0.
         previous, virtual = None, None
-        for k in self.order:
+        for k, first, last in self.batches():
             l = self.dest[k]
             i, j = m.ids[k], m.ids[l]
             member, target = m.members[k], m.members[l]
-            key = (j, target.reversal)
+            key = (j, target.reversal, first)
             g, coeff = m.states[i]
             gv, other = m.states[j]
             if key != previous:
                 del virtual
-                virtual = device_rows(other[m.skip:], target.reversal, xp)
+                virtual = device_rows(other[first:last], target.reversal, xp)
                 previous = key
             occ = device_rows(coeff[:m.occ], member.reversal, xp)
             a, pa = physical(member, g, m.den)
             b, pb = physical(target, gv, m.den)
             ia, ib = self.index(a), self.index(b-self.shift[k])
             pa, pb = xp.asarray(pa), xp.asarray(pb)
-            w = self.scale*self.weights[:, :, k].T*(1.-m.prob[k, :m.occ, None]*m.prob[l, None, m.skip:])
-            opt = self.optical(axis, k, a, occ, virtual) if self.gamma else None
+            w = self.scale*self.weights[first-m.skip:last-m.skip, :, k].T
+            w *= 1.-m.prob[k, :m.occ, None]*m.prob[l, None, first:last]
+            opt = self.optical(axis, k, a, occ, virtual, first) if self.gamma else None
             loss += negative_cost(w, self.invg, opt, occ, virtual, xp)
             weight = xp.asarray(w)
             for start in range(0, m.occ, self.batch):
                 sl = slice(start, min(start+self.batch, m.occ))
                 left = normalized_fft(occ[sl]*pa, ia, self.shape, xp)
-                for col in range(nc):
-                    # Forward product, projection, static weights, then the
-                    # adjoint projection and adjoint of the product FFT.
-                    rhs = xp.fft.fftn(left*pot[col], axes=(1, 2, 3)).reshape(len(left), -1)
+                for col in range(0, nc, self.field_batch):
+                    # Group fields before both large virtual-band GEMMs. An
+                    # arbitrary tile can cross the primal/adjoint boundary.
+                    stop = min(col+self.field_batch, nc)
+                    group = slice(col, stop)
+                    size = stop-col
+                    rows = size*len(left)
+                    source = (left[None]*pot[group, None]).reshape((rows, *self.shape))
+                    rhs = xp.fft.fftn(source, axes=(1, 2, 3)).reshape(rows, -1)
+                    del source
                     src = rhs[:, ib]*pb.conj()/prod(self.shape)
                     del rhs
-                    amp = (src.conj()@virtual.T).conj()
+                    amp = (src.conj()@virtual.T).conj().reshape(size, len(left), -1)
+                    del src
                     if self.gamma:
-                        amp += yz[self.zero, col]*opt[sl]
-                    amp *= weight[sl] if col < nc//2 else weight[sl].conj()
+                        amp += yz[self.zero, group, None, None]*opt[sl]
+                    split = max(0, min(stop, nc//2)-col)
+                    if split:
+                        amp[:split] *= weight[sl]
+                    if split < size:
+                        amp[split:] *= weight[sl].conj()
                     if self.gamma:
-                        head[col] += xp.sum(opt[sl].conj()*amp, dtype=xp.complex128)
-                    right = normalized_fft((amp@virtual)*pb, ib, self.shape, xp)
-                    total[col] += (left.conj()*right).sum(axis=0, dtype=xp.complex128)
-                    del right, src, amp
+                        head[group] += xp.sum(opt[sl].conj()*amp, axis=(1, 2), dtype=xp.complex128)
+                    right = normalized_fft((amp.reshape(rows, -1)@virtual)*pb, ib, self.shape, xp)
+                    del amp
+                    right = right.reshape((size, *left.shape))
+                    right *= left.conj()
+                    total[group] += right.sum(axis=1, dtype=xp.complex128)
+                    del right
                 del left
             del occ, opt, weight
         del virtual, pot
