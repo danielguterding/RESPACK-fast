@@ -47,6 +47,42 @@ def integrate(mass, inverse, d, xp=np):
     return (mass/d)*(a+xp.sum(w*y/den, axis=0))
 
 
+def balances(cross, norm2, energy, f, d, xp=np):
+    """Integrate the four coefficients with one real scale per positive node.
+
+    Use scalar forms or *traces* of matrix forms. Every finite nonnegative
+    scale works, even if a denominator is too small to optimize.
+    """
+    left, table = coefficients()
+    twice, w = xp.asarray(table.reshape((2, -1)+cross.ndim*(1,)))
+    s = .5*twice
+    low = d+s*(f-d)
+    den = s*norm2+low*energy
+    t = xp.where(den > 0., xp.maximum(cross, 0.)/xp.where(den > 0., den, 1.), 0.)
+    t = xp.minimum(t, 1.e10)
+    wt = w/low
+    return (left/d+xp.sum(wt, axis=0), xp.sum(2*wt*s*t, axis=0),
+            xp.sum(wt*(s*t)**2, axis=0), xp.sum(w*s*t**2, axis=0))
+
+
+def variance_data(source, trial, residual, leak, coupling, lower, xp=np):
+    """Three scalar forms for D=G-f, from the existing shifted residual."""
+    h = source-residual-lower[:, None]*trial
+    hn = norm(h, xp)
+    error = coupling*leak
+    cross = inner(source, h, xp)-error*norm(source, xp)
+    norm2 = (hn+error)**2
+    energy = inner(trial, h, xp)+leak*(hn+coupling*norm(trial, xp))
+    return cross, norm2, xp.maximum(energy, 0.)
+
+
+def variance_estimate(mass, data, f, d, xp=np):
+    """A variational upper bound valid for the measured trial, including its leak."""
+    cross, norm2, energy = data
+    a, b, c, e = balances(cross, norm2, energy, f, d, xp)
+    return xp.maximum(0., a*mass-b*cross+c*norm2+e*energy)
+
+
 def inner(a, b, xp):
     return xp.sum(a.conj()*b, axis=1).real
 
@@ -106,10 +142,11 @@ class Shifted:
         self.xp = xp
         self.batch = batch
         self.steps = tail.steps
+        self.variance = tail.variance
         self.gram = float(GRAM)
         self.coupling = .5*rec['radius_ticks']/SCALE*np.sqrt(model.n/(1-self.gram))
 
-    def solve(self, src, e, lower, sign, step, resident, *, matrix=False):
+    def solve(self, src, e, lower, sign, step, resident, *, matrix=False, variance=False):
         """Apply a proposal filter and remeasure the equation in complex128.
 
         Each source row may already have arbitrary retained components
@@ -122,6 +159,8 @@ class Shifted:
         y = xp.empty_like(src)
         leak = xp.empty(m, dtype=xp.float64)
         upper, delta = xp.empty_like(leak), xp.empty_like(leak)
+        if variance:
+            data = xp.empty((3, m), dtype=xp.float64)
 
         def action(x, sl):
             out = self.op(x if sign == 1 else x.conj())
@@ -154,6 +193,11 @@ class Shifted:
             sl = slice(start, min(m, start+self.batch))
             r = src[sl]-action(y[sl], sl)
             upper[sl], delta[sl] = bound(src[sl], y[sl], r, leak[sl], self.coupling, lower[sl], xp)
+            if variance:
+                data[:, sl] = xp.stack(variance_data(src[sl], y[sl], r, leak[sl],
+                                                     self.coupling, lower[sl], xp))
+        if variance:
+            return data, upper, delta
         return y, upper, delta
 
     def optical(self, velocity, e, local, sign, step, resident):
@@ -173,7 +217,12 @@ class Shifted:
             body += head[:, None, None]*v[None]
             penalty = xp.abs(head[:, None])*delta[None]*xp.sqrt(diameter)
         src = body.reshape(rows)
-        upper = self.solve(src, levels, lower, sign, step, resident)[1]
+        data, upper, _ = self.solve(src, levels, lower, sign, step, resident, variance=self.variance)
+        if not self.variance:
+            del data
         mass = inner(src, src, xp).reshape(fields, n)
         best = integrate(mass, upper.reshape(fields, n), xp.asarray(d), xp)
+        if self.variance:
+            extra = variance_estimate(mass, data.reshape(3, fields, n), xp.asarray(local), xp.asarray(d), xp)
+            best = xp.minimum(best, extra)
         return (xp.sqrt(best)+penalty)**2

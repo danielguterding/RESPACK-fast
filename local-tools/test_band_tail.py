@@ -113,6 +113,28 @@ def moments(xp):
     print('Shifted inverse checks passed', flush=True)
 
 
+def variance(xp):
+    """Two-point support makes every variational node sharp for an exact trial."""
+    from band_moment import integrate, variance_data, variance_estimate, upper_rule
+    z = np.linspace(.001, 1., 129)
+    d = .5+z
+    f = d*(1.+z)
+    gap = np.column_stack((f, f/z))
+    source = np.sqrt(np.column_stack((z, 1.-z)))
+    source[0] = 0.
+    y = source/(gap+d[:, None])
+    exact = np.sum(source**2*sum(float(w)/(float(x)*gap+(1.-float(x))*d[:, None])
+                                  for x, w in upper_rule()), axis=1)
+    inp = source, y, np.zeros_like(y), np.zeros_like(z)
+    data = variance_data(*(xp.asarray(t) for t in inp), 0., xp.asarray(f+d), xp)
+    mass = xp.asarray(np.sum(source**2, axis=1))
+    value = variance_estimate(mass, data, xp.asarray(f), xp.asarray(d), xp)
+    assert np.max(abs(host(xp, value)-exact)) < 2.e-12
+    first = xp.asarray(np.sum(source*y, axis=1))
+    assert float(xp.max(integrate(mass, first, xp.asarray(d), xp)-value)) > .01
+    print('Second moment contacts passed', flush=True)
+
+
 def check(doc, values, evidence, label):
     data = doc['band_tail']
     lo, hi = data['interval_eV']
@@ -160,6 +182,30 @@ def matrices(xp):
         for t, u in zip((nodes+1)/2, weights):
             weight += 6*u*t*(1-t)**2/(t*gap+(1-t)*floor[:, None])
         positive(host(xp, estimate)-gram(b, b*weight, np))
+        # Include imperfect projection on the retained part, nonzero
+        # coupling across the cut, and a nearly exact or very bad trial.
+        from band_tail_matrix import variance_form
+        from band_moment import variance_data, variance_estimate
+        cut = 2
+        yq = y.copy()
+        yq[..., :cut] *= .01
+        if k % 5 == 0:
+            yq[..., :cut] = 0.
+        off = .1*z(n, ng-cut, cut)
+        loss = np.max(np.linalg.norm(off, axis=(-2, -1), ord=2))
+        r = b-yq*(gap+floor[:, None])
+        r[..., cut:] -= np.einsum('ngi,dni->dng', off, yq[..., :cut])
+        r[..., :cut] -= np.einsum('ngi,dng->dni', off.conj(), yq[..., cut:])
+        leak = np.linalg.norm(yq[..., :cut], axis=-1)
+        local = xp.asarray(gap[:, cut:].min(axis=1))
+        cols = [xp.asarray(t) for t in (b, yq, r, leak)]
+        upper = variance_form(cols[0], base, *cols[1:], loss, local, xp.asarray(floor), xp)
+        weight[:, :cut] = 0.
+        actual = gram(b, b*weight, np)
+        positive(host(xp, upper)-actual)
+        single = variance_data(*(t[0] for t in cols), loss, local+xp.asarray(floor), xp)
+        scalar = variance_estimate(base[:, 0, 0], single, local, xp.asarray(floor), xp)
+        assert np.min(host(xp, scalar)-actual[:, 0, 0]) >= -1.e-10
         # One nonnormal operator, with several separate charged arms.
         a = z(ng, ng)
         a = .5*np.eye(ng)+a.conj().T@a
@@ -242,6 +288,10 @@ def synthetic(work, args, xp):
         assert doc['band_tail']['optical_velocity'] == 'kinetic'
     rejected(lambda: probe.run(src, [3]*3, 2.71, args.weights, tail_edge_ry=1.6, tail_steps=2, xp=xp),
              'require positive')
+    rejected(lambda: probe.run(src, [3]*3, 2.71, args.weights, tail_edge_ry=1.6, tail_variance=True, xp=xp),
+             'positive --tail-steps')
+    rejected(lambda: probe.run(src, [3]*3, 2.71, args.weights, tail_variance=True, xp=xp),
+             'Use tail options')
     matrix_scan(src, args.weights, work, xp)
     # A finite star, complete product space and a nonzero added bare interaction.
     options = dict(q=2, all_products=True, extend_density=True, tail_edge_ry=1.6,
@@ -345,8 +395,16 @@ def silicon(root, args, xp):
         check(shifted, ref, 'QE point reports', f'SILICON_MOMENT_{n}')
         left, right = shifted['band_tail']['interval_eV']
         assert t['interval_eV'][0] < left <= right <= t['interval_eV'][1]+1.e-12
+        refined = probe.run(here, [3]*3, 2.71, args.weights, iterations=0, tail_audit=parts, tail_qe=root,
+                            tail_steps=8, tail_variance=True, batch=3, field_batch=2,
+                            final_batch=7 if n == 14 else 0, xp=xp)
+        check(refined, ref, 'QE point reports', f'SILICON_VARIANCE_{n}')
+        lo, hi = refined['band_tail']['interval_eV']
+        assert refined['band_tail']['tail_variance'] and left-1.e-12 <= lo <= hi <= right+1.e-12
         full = sub.run(here, [3]*3, 2.71, args.weights, basis, iterations=0, tail_audit=parts, tail_qe=root,
-                       tail_steps=8, batch=3, field_batch=2, final_batch=7 if n == 14 else 0, xp=xp)
+                       tail_steps=8, tail_variance=True, batch=3, field_batch=2,
+                       final_batch=7 if n == 14 else 0, xp=xp)
+        assert full['band_tail']['tail_variance']
         for value in ref:
             verify(full['band_tail']['target'], value*np.outer(c, c))
         print('SILICON_MATRIX', n, full['band_tail']['target']['unit_mixture_range_eV'])
@@ -363,7 +421,7 @@ def silicon(root, args, xp):
     fresh = probe.run(trial, [3]*3, 2.71, args.weights, operator_spec=params,
                       velocity=root/'velocity-20/velocity.bin', tail_audit=parts, tail_qe=root,
                       iterations=6, gcr=3, goal_meV=1.e-7, source_tolerance=.5, tail_steps=8,
-                      batch=3, field_batch=2, final_batch=7, xp=xp)
+                      tail_variance=True, batch=3, field_batch=2, final_batch=7, xp=xp)
     lo, hi = fresh['interval_eV']
     assert fresh['goal_reached'] and lo-1.e-10 <= values[1] <= hi+1.e-10
     assert abs(values[0]-fresh['source_eV']) < 1.e-11 and fresh['source_interval_eV'] == [lo, hi]
@@ -400,6 +458,7 @@ def main():
             del os.environ[key]
     algebra(xp)
     moments(xp)
+    variance(xp)
     matrices(xp)
     with tempfile.TemporaryDirectory() as work:
         synthetic(Path(work).resolve(), args, xp)

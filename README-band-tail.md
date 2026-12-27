@@ -287,11 +287,73 @@ $(\sqrt J+\sqrt\alpha\,|p|\delta_v/f)^2$ using the uniform diameter
 $\alpha$ and the triangle inequality. This retains the joint
 amplitude even as the denominators change from band to band.
 
+### Reusing the residual at all quadrature nodes
+
+Add `--tail-variance` to `--tail-steps N` with $N>0$ in either
+probe. This uses the local energy floor $f$ and three real forms
+computed from the same trial and residual. It needs no additional
+applications of the QE Hamiltonian, occupied projection or CG steps.
+The scalar calculation takes the smaller of this estimate and the
+first-moment estimate for each field and initial band. The matrix
+calculation compares traces of whole upper matrices. Individual
+directions in the two matrices can be ordered differently.
+
+For a node $s$ of the positive upper rule put
+$$
+ D=G-fI,\qquad \ell=(1-s)d+sf,\qquad A=\ell I+sD .
+$$
+On the complementary subspace $D\succeq0$ and $\ell>0$. For any
+real $t$ and trial $y$, we have
+$$
+ \langle Qb,A^{-1}Qb\rangle
+ \ \le\ \frac{\|Qb-st DQy\|^2}{\ell}
+               +s t^2\langle Qy,DQy\rangle .
+$$
+Subtracting the left side gives
+$(s/\ell)\|D^{1/2}A^{1/2}(tQy-A^{-1}Qb)\|^2$. If the shifted
+solution at $d$ is exact, then $DQy=Qb-(f+d)Qy$. The estimate uses
+both the first and the second inverse moments and thus the spectral
+variance. For support on $f$ and one other energy, one scalar matches
+that second energy at each node and the inequality becomes equality.
+The error of the positive quadrature remains.
+
+The program also allows arbitrary inaccurate trials. From the
+remeasured residual for $\sigma=d$ take $h=b-r-(f+d)y$.
+Then $DQy=Qh-QH(I-Q)y$ and the last term has norm at most
+$u=\rho\epsilon$. Define
+$$
+ \begin{aligned}
+ M&=\|b\|^2, & B&=\operatorname{Re}\langle b,h\rangle-u\|b\|,\\
+ C&=(\|h\|+u)^2, & V&=\operatorname{Re}\langle y,h\rangle+
+             \epsilon(\|h\|+\rho\|y\|).
+ \end{aligned}
+$$
+For $t\ge0$, bound $\|Qb-st DQy\|$ by
+$\|b-sth\|+st u$. In the cross term use
+$\|b-sth\|\le\|b\|+st\|h\|$. The resulting upper bound is
+$$
+ (M-2st B+s^2t^2 C)/\ell +s t^2 V .
+$$
+Choose $t=\max(B,0)/(s C+\ell V)$ when the denominator is positive.
+Zero and clipped scales are also valid, with the original quadratic
+evaluated at the chosen value. The leftmost node contributes only
+$M/d$. Integrating the four coefficients before combining forms
+avoids an extra dimension in the matrix storage.
+
+For a matrix source use real symmetric Gram and cross matrices
+in $M,B,C,V$. In each additive error term use Frobenius norms
+of the corresponding columns and multiply by the identity. In
+particular, $C=h^\dagger h+u(2\|h\|_F+u)I$ as a real form. Use
+the Euclidean norm of all column leak bounds for $\epsilon$ and
+choose $t$ from traces. The same derivation for every unit mixture
+proves the matrix upper bound. The optical velocity error is added
+as in the first-moment calculation.
+
 ## Every real mixture of a density basis
 
 The [subspace probe](README-probe-eps.md#several-densities-and-all-their-cross-terms)
 accepts the same `--tail-edge-ry` or `--tail-audit` options,
-including `--tail-qe` and `--tail-steps`. It also accepts
+including `--tail-qe`, `--tail-steps` and `--tail-variance`. It also accepts
 [`--all-products` with optional `--extend-density`](README-probe-eps.md#several-densities-and-all-their-cross-terms).
 For example,
 
@@ -414,7 +476,10 @@ python3 local-tools/test_band_tail.py --program build/cpu/src/chiqw/calc_chiqw \
 Tests cover complex nonnormal responses, both optimized scales,
 dependent deflation columns, matrix bounds on signed density mixtures,
 time reversal, translated permutations,
-panelled projection and larger dense scans. The optional case retains
+panelled projection and larger dense scans. The variance test includes
+a sharp two-energy example, incomplete projection with coupling to the
+retained frame and the pointwise inequality on complex charge mixtures.
+The optional case retains
 first 14 and then 20 QE-based columns. For each cut it explicitly
 diagonalizes the compressed Hamiltonian and runs an independent
 screening calculation with 169 bands, the largest common count in

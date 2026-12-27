@@ -32,7 +32,9 @@ To check a computed prefix for missing lower states, [count the
 levels](README-qe-count.md) using the same potential export.
 The [empty-band tail test](README-band-tail.md) uses these levels to
 bound both directions of the change in a charge interaction, including
-a simultaneous increase in the dielectric cutoff.
+a simultaneous increase in the dielectric cutoff. With a shifted
+trial, [reuse its residual at every quadrature node](README-band-tail.md#reusing-the-residual-at-all-quadrature-nodes)
+to retain information on spectral variance.
 To bound how far later bands can reverse a
 measured decrease, [check passivity](README-w4-gpu.md#can-more-bands-undo-a-decrease)
 on the final inverse. For [small Fermi-level changes](README-band-scan.md#changing-the-fermi-level),

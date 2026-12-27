@@ -54,6 +54,25 @@ def moment_form(src, y, residual, leak, coupling, lower, xp):
             +cost[:, None, None]*xp.eye(dim))
 
 
+def variance_form(src, mass, y, residual, leak, coupling, f, d, xp=np):
+    """Use one real scale per state and node, chosen by the sum over basis columns."""
+    from band_moment import balances
+    h = src-residual-(f+d)[None, :, None]*y
+    hh = gram(h, h, xp)
+    hn = xp.sqrt(xp.maximum(0., trace(hh, xp)))
+    eps = xp.sqrt(xp.sum(leak**2, axis=0))
+    err = coupling*eps
+    unit = xp.eye(len(src))
+    sn = xp.sqrt(xp.maximum(0., trace(mass, xp)))
+    yn = xp.sqrt(xp.sum(xp.abs(y)**2, axis=(0, 2)))
+    cross = gram(src, h, xp)-(err*sn)[:, None, None]*unit
+    norm2 = hh+(err*(2*hn+err))[:, None, None]*unit
+    energy = gram(y, h, xp)+(eps*(hn+coupling*yn))[:, None, None]*unit
+    a, b, c, e = balances(trace(cross, xp), trace(norm2, xp), trace(energy, xp), f, d, xp)
+    return (a[:, None, None]*mass-b[:, None, None]*cross
+            +c[:, None, None]*norm2+e[:, None, None]*energy)
+
+
 def tangent(mass, inverse, d, xp):
     """A positive affine majorant for the shifted vertex rule, shared by every mixture."""
     from band_moment import rule_arrays
@@ -79,9 +98,14 @@ def weighted(vertex, body, amps, sl, gap):
         body += amps[:, None, None]*trial[None, sl]
     y, r, leak = solver.solve(body.reshape(-1, ng), xp.tile(energy, dim), xp.tile(lower, dim),
                               vertex.sign, vertex.step, vertex.resident, matrix=True)
-    inverse = moment_form(body, y.reshape(body.shape), r.reshape(body.shape), leak.reshape(dim, n),
-                          solver.coupling, lower, xp)
-    estimate = tangent(gram(body, body, xp), inverse, d, xp)
+    y, r, leak = y.reshape(body.shape), r.reshape(body.shape), leak.reshape(dim, n)
+    inverse = moment_form(body, y, r, leak, solver.coupling, lower, xp)
+    mass = gram(body, body, xp)
+    estimate = tangent(mass, inverse, d, xp)
+    if solver.variance:
+        other = variance_form(body, mass, y, r, leak, solver.coupling, xp.asarray(vertex.local[sl]), d, xp)
+        use = trace(other, xp) < trace(estimate, xp)
+        estimate = xp.where(use[:, None, None], other, estimate)
     if vertex.optical is not None:
         head = (amps.conj()[:, None]*amps[None, :]).real
         cost = (vertex.diameter[sl]*delta[sl]**2)[:, None, None]*head

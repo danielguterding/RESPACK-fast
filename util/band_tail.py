@@ -182,9 +182,12 @@ class Vertex:
 class BandTail:
     """Conditional upper and lower bounds for the larger-sphere contraction."""
 
-    def __init__(self, model, ids, edge, audit, projectors, steps=0):
+    def __init__(self, model, ids, edge, audit, projectors, steps=0, variance=False):
         require(type(steps) is int and steps >= 0 and (not steps or audit is not None),
                 'Shifted solves require positive --tail-steps and --tail-audit')
+        require(isinstance(variance, bool) and (not variance or steps > 0),
+                'Use --tail-variance with positive --tail-steps')
+        self.variance = variance
         self.steps = steps
         require((edge is None) != (audit is None), 'Use a single source of complement energies')
         gamma = any(len(model.stars[i].blocks) == 3 for i in ids)
@@ -327,6 +330,8 @@ class BandTail:
         if self.steps:
             scope = 'Numerical, fixed frames and response. Eigenstates of compressed QE with exact static weights.'
             extra['moment_sha256'] = digest(Path(__file__).with_name('band_moment.py'))
+            if self.variance:
+                extra['tail_variance'] = True
         return dict(**extra, scope=scope, tail_steps=self.steps,
                     code_sha256=digest(Path(__file__)), evidence=self.source, points=self.records,
                     optical_velocity=self.velocity, projector_sha256=self.fingerprints,
