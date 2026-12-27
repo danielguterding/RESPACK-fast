@@ -5,7 +5,7 @@ install(PROGRAMS qe2respack/qe2respack.py transfer_analysis/tr.py
         project_velocity.py qe_velocity.py qe_extend_bands.py qe_band_count.py
         DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES nc_ritz.py nc_operator.py nc_counts.py nc_complement.py nc_audit.py
-        product_support.py static_response.py band_tail.py band_moment.py band_tail_matrix.py
+        product_support.py static_response.py band_tail.py band_moment.py band_tail_matrix.py band_geometry.py
         passive_response.py DESTINATION ${CMAKE_INSTALL_BINDIR})
 if(RESPACK_BUILD_XTAPP)
   add_subdirectory(xtapp2respack)

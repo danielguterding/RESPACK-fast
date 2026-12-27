@@ -11,10 +11,11 @@ from nc_operator import Hamiltonian, point, potential
 from static_response import device_rows
 
 
-@lru_cache(maxsize=1)
-def upper_rule():
-    """Positive left Radau rules for the density 12*x*(1-x)^2, exact to degree two."""
-    step = Fraction(1, 16)
+@lru_cache(maxsize=2)
+def upper_rule(stop=Fraction(1)):
+    """Positive left Radau rules for 12*x*(1-x)^2 on [0,stop], exact to degree two."""
+    require(isinstance(stop, Fraction) and 0 < stop <= 1, 'Invalid integration edge')
+    step = stop/16
     nodes = []
     for j in range(16):
         a = j*step
@@ -22,39 +23,50 @@ def upper_rule():
         m, s, q = (12*sum(c*step**(k+t+1)/(k+t+1) for t, c in enumerate(p)) for k in range(3))
         require(0 < q/s < step and s*s < m*q, 'Nonpositive Radau data')
         nodes.extend([(a, m-s*s/q), (a+q/s, s*s/q)])
-    require([sum(w*x**p for x, w in nodes) for p in range(3)] ==
-            [1, Fraction(2, 5), Fraction(1, 5)], 'Wrong tetrahedron quadrature')
+    for p in range(3):
+        exact = 12*sum(b*stop**(j+p)/(j+p) for j, b in [(2, 1), (3, -2), (4, 1)])
+        require(sum(w*x**p for x, w in nodes) == exact, 'Wrong tetrahedron quadrature')
     return tuple(nodes)
 
 
-@lru_cache(maxsize=1)
-def coefficients():
-    nodes = upper_rule()
+@lru_cache(maxsize=1024)
+def coefficients(stop=Fraction(1)):
+    nodes = upper_rule(stop)
     return float(nodes[0][1]), np.array([(float(2*x), float(w)) for x, w in nodes[1:]]).T
 
 
-def rule_arrays(y, xp):
+def nodes_for(y, xp, rule):
+    """Broadcast the common upper rule or a clipped rule per initial band."""
+    if rule is None:
+        a, q = coefficients()
+        c, w = xp.asarray(q.reshape((2, -1)+y.ndim*(1,)))
+    else:
+        a, q = rule
+        require(a.shape == y.shape[-1:] and q.shape == (2, 31, len(a)), 'Wrong vertex rule')
+        c, w = q.reshape((2, 31)+(y.ndim-1)*(1,)+(len(a),))
+    return a, c, w
+
+
+def rule_arrays(y, xp, rule=None):
     """Broadcast all positive nodes, evaluating the whole rule in a few kernels."""
-    a, q = coefficients()
-    c, w = xp.asarray(q.reshape((2, -1)+y.ndim*(1,)))
+    a, c, w = nodes_for(y, xp, rule)
     return a, c, w, c+(1-c)*y
 
 
-def integrate(mass, inverse, d, xp=np):
+def integrate(mass, inverse, d, xp=np, rule=None):
     """Integrate the concave majorant using only mass and (G+d)^-1."""
     y = xp.minimum(1., 2*d*inverse/xp.where(mass > 0., mass, 1.))
-    a, _, w, den = rule_arrays(y, xp)
+    a, _, w, den = rule_arrays(y, xp, rule)
     return (mass/d)*(a+xp.sum(w*y/den, axis=0))
 
 
-def balances(cross, norm2, energy, f, d, xp=np):
+def balances(cross, norm2, energy, f, d, xp=np, rule=None):
     """Integrate the four coefficients with one real scale per positive node.
 
     Use scalar forms or *traces* of matrix forms. Every finite nonnegative
     scale works, even if a denominator is too small to optimize.
     """
-    left, table = coefficients()
-    twice, w = xp.asarray(table.reshape((2, -1)+cross.ndim*(1,)))
+    left, twice, w = nodes_for(cross, xp, rule)
     s = .5*twice
     low = d+s*(f-d)
     den = s*norm2+low*energy
@@ -76,10 +88,10 @@ def variance_data(source, trial, residual, leak, coupling, lower, xp=np):
     return cross, norm2, xp.maximum(energy, 0.)
 
 
-def variance_estimate(mass, data, f, d, xp=np):
+def variance_estimate(mass, data, f, d, xp=np, rule=None):
     """A variational upper bound valid for the measured trial, including its leak."""
     cross, norm2, energy = data
-    a, b, c, e = balances(cross, norm2, energy, f, d, xp)
+    a, b, c, e = balances(cross, norm2, energy, f, d, xp, rule)
     return xp.maximum(0., a*mass-b*cross+c*norm2+e*energy)
 
 
@@ -205,7 +217,7 @@ class Shifted:
         y, _, delta = self.solve(velocity, xp.asarray(e), xp.asarray(local), sign, step, resident)
         return y, delta
 
-    def estimate(self, body, head, optical, e, local, d, diameter, sign, step, resident):
+    def estimate(self, body, head, optical, e, local, d, diameter, sign, step, resident, rule=None):
         xp = self.xp
         fields, n, ng = body.shape
         rows = (fields*n, ng)
@@ -221,8 +233,8 @@ class Shifted:
         if not self.variance:
             del data
         mass = inner(src, src, xp).reshape(fields, n)
-        best = integrate(mass, upper.reshape(fields, n), xp.asarray(d), xp)
+        best = integrate(mass, upper.reshape(fields, n), xp.asarray(d), xp, rule)
         if self.variance:
-            extra = variance_estimate(mass, data.reshape(3, fields, n), xp.asarray(local), xp.asarray(d), xp)
+            extra = variance_estimate(mass, data.reshape(3, fields, n), xp.asarray(local), xp.asarray(d), xp, rule)
             best = xp.minimum(best, extra)
         return (xp.sqrt(best)+penalty)**2

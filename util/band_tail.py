@@ -152,6 +152,8 @@ class Vertex:
     initial: np.ndarray
     local: np.ndarray
     diameter: object
+    gap: np.ndarray
+    rule: object
     velocity: object
     solver: object
     optical: object
@@ -182,7 +184,7 @@ class Vertex:
 class BandTail:
     """Conditional upper and lower bounds for the larger-sphere contraction."""
 
-    def __init__(self, model, ids, edge, audit, projectors, steps=0, variance=False):
+    def __init__(self, model, ids, edge, audit, projectors, steps=0, variance=False, geometry=False):
         require(type(steps) is int and steps >= 0 and (not steps or audit is not None),
                 'Shifted solves require positive --tail-steps and --tail-audit')
         require(isinstance(variance, bool) and (not variance or steps > 0),
@@ -219,6 +221,10 @@ class BandTail:
         require(np.isfinite(self.edges).all() and self.edges.min() > model.mu and self.gaps.min() > 0,
                 'Need empty final states separated from every occupied band')
         self.velocity = 'nonlocal' if need_velocity else 'kinetic' if gamma else None
+        self.geometry = None
+        if geometry:
+            from band_geometry import Geometry
+            self.geometry = Geometry(model)
 
     def optical(self, op, k, axis, a, initial, resident):
         """Velocity in the final frame. Verify its retained nonlocal matrix elements."""
@@ -252,6 +258,8 @@ class BandTail:
         xp, m = op.xp, op.model
         solver, last_j = None, None
         step = op.final_batch or m.n
+        if self.geometry is not None:
+            gaps = self.edges[m.ids[op.dest], None]-self.geometry.energy
         for group in op.groups:
             target = op.dest[group[0]]
             j = m.ids[target]
@@ -274,9 +282,12 @@ class BandTail:
                 ia, ib = op.index(a), op.index(b-op.shift[k])
                 pa, pb = xp.asarray(pa), xp.asarray(pb)
                 local = self.edges[j]-m.energy[i, :m.occ]
-                # Convexity of the inverse gap, using this vertex and
-                # the global gap at the three remaining vertices.
-                diameter = xp.asarray(.4/local+.6/self.gaps)
+                if self.geometry is None:
+                    # Use convexity and a common gap at the three other vertices.
+                    gap, rule = self.gaps, None
+                    diameter = xp.asarray(.4/local+.6/gap)
+                else:
+                    gap, diameter, rule = self.geometry.bounds(k, gaps, xp)
                 velocity, optical = None, None
                 initial = m.energy[i, :m.occ]
                 if op.gamma:
@@ -287,7 +298,7 @@ class BandTail:
                         optical = solver.optical(velocity, initial, local, sign, step, resident)
                     velocity /= xp.asarray(local[:, None])
                 yield Vertex(op, occ, ia, ib, pa, pb, states, sign, step, resident,
-                             initial, local, diameter, velocity, solver, optical)
+                             initial, local, diameter, gap, rule, velocity, solver, optical)
                 del occ, velocity, optical
             del resident
 
@@ -308,8 +319,8 @@ class BandTail:
                 del head
                 total[0, take] += mass.sum(axis=1)
                 if v.solver is not None:
-                    weighted = v.solver.estimate(src, amps, v.optical, v.initial, v.local, self.gaps,
-                                                 v.diameter, v.sign, v.step, v.resident)
+                    weighted = v.solver.estimate(src, amps, v.optical, v.initial, v.local, v.gap,
+                                                 v.diameter, v.sign, v.step, v.resident, v.rule)
                     mass = xp.minimum(mass, weighted)
                 total[1, take] += mass.sum(axis=1)
                 del src
@@ -327,9 +338,15 @@ class BandTail:
             require(sha == digest(self.folder/name), 'QE projectors changed during probe')
         extra = {}
         scope = 'Numerical, fixed frames and response. Orthonormal additions with exact static weights.'
+        if self.geometry is not None:
+            extra['tail_geometry'] = dict(diagonals=[i+1 for i in self.geometry.choices],
+                                          vertex_caps=self.geometry.summary,
+                                          code_sha256=digest(Path(__file__).with_name('band_geometry.py')),
+                                          mesh_sha256=digest(Path(__file__).with_name('tetra_shift.py')))
+        if self.steps or self.geometry is not None:
+            extra['moment_sha256'] = digest(Path(__file__).with_name('band_moment.py'))
         if self.steps:
             scope = 'Numerical, fixed frames and response. Eigenstates of compressed QE with exact static weights.'
-            extra['moment_sha256'] = digest(Path(__file__).with_name('band_moment.py'))
             if self.variance:
                 extra['tail_variance'] = True
         return dict(**extra, scope=scope, tail_steps=self.steps,

@@ -7,7 +7,8 @@ Retain the specified wave functions, Fermi level, exclusion rule and
 integration settings. The test allows a
 larger response sphere **and** any number of further orthonormal empty
 states in the same one-particle basis. With checked QE states, [one shifted inverse moment](#using-one-shifted-inverse-moment)
-can further tighten the estimate. The test works for a single charge,
+can further tighten the estimate. The optional [tetrahedron geometry](#using-the-other-three-vertices-and-the-occupied-fraction)
+test uses the neighboring gaps and partial occupations. The test works for a single charge,
 neutral contrast or Hermitian Wannier density matrix. It needs no
 eigenvectors of the remaining states.
 
@@ -186,6 +187,80 @@ $$
 This retains interference between optical and regular terms.
 Multiply by the squared row scale and sum over all initial
 states and vertices to obtain each $E_\pm$.
+
+### Using the other three vertices and the occupied fraction
+
+Add `--tail-geometry` to either probe, with or without a shifted
+calculation. This uses the translated final momentum for each initial
+point, all the individual audited energy floors when available and
+the specified Fermi level. The report lists the extrema and mean of
+the **upper bounds** on vertex masses for every partially occupied
+band. They need not integrate to the electron count. The bounds allow
+the shortest periodic body diagonal as in `ttrhdrn_mkidx`, including
+all choices whose squared lengths differ from the minimum by at most
+$10^{-12}$ of the largest squared length. The comparison uses rational
+arithmetic on the binary64 reciprocal vectors. Check that the diagonal
+used is among those reported. The calculation requires a single such
+triangulation across the grid, a vertex-weighted
+linear tetrahedron integral for the additions and nonnegative reductions
+of that integral. It leaves the retained integration rule unchanged.
+
+Write $f_k=\mu_{k+q}-e_{ik}$ for one fixed initial band. The 24
+incident tetrahedra of a vertex $k$ give 72 other vertices $j$,
+counted with periodic multiplicities. At fixed selected barycentric
+coordinate $s$, the other three have equal mean $(1-s)/3$. For
+each omitted level with gap $g\ge f_k$, convexity bounds its
+inverse gap by the corresponding mixture of
+$1/(s g+(1-s) f_j)$. This last expression is concave in $1/f_j$.
+For the full vertex measure we may therefore replace the other
+three gaps by the harmonic mean of all 72 floors. Use the smallest
+of the candidate harmonic means, denoted by $h$.
+
+If $h\le f_k$, use $d=h$ in the rules below. If $h>f_k$, use
+$d=f_k$ and set $r=h/f_k$, reduced to at most eight for numerical
+stability. With $p(s)=12s(1-s)^2$, the substitution
+$t=s/(s+(1-s)r)$ gives
+$$
+ \int_0^1\frac{p(s)}{s g+(1-s)r f_k}\,ds
+ =\int_0^1\frac{p(t)}{t g+(1-t)f_k}
+          \frac{r}{[1+(r-1)t]^4}\,dt .
+$$
+The extra factor is positive and decreasing. Its product with the
+reciprocal still has a nonpositive third derivative in $t$, as one
+can see by differentiating each factor. Multiply the positive
+quadrature weights below by this factor. Their contribution to the
+concavity proof still has the required sign since the positive part
+of $t(1-2t)$ occurs at smaller $t$ than the negative part.
+
+For fractional occupation the incident tetrahedra need not remain
+equally weighted at a given $s$. Use the smallest of the local
+and all neighboring gap floors for $d$ instead. For each diagonal
+compute the mean vertex mass of the occupied pieces and take the
+largest such mass $m$. In one tetrahedron the normalized vertex
+measure is uniform barycentric measure multiplied by $4s$.
+Duplicating this vertex in a uniform four-dimensional simplex gives
+precisely that law by combining its two coordinates. For the five
+energies $x_0,\ldots,x_4$ including the duplicate, the occupied
+fraction is the fourth divided difference of $(\mu_F-x)_+^4$.
+Indeed the fourth derivative off the threshold is
+$24\,\mathbf 1_{x<\mu_F}$, whose integral over the simplex gives
+the divided difference by repeated integration. Use derivatives
+divided by factorials at repeated nodes. A tetrahedron flat at
+$\mu_F$ is retained in full for this bound. These steps treat the
+binary64 energies as rationals.
+
+Among subsets of a given mass the largest integral of a decreasing
+function of $s$ keeps the smallest $s$. To see this, subtract its
+value at the cutoff from the integrand and compare the two sides
+separately. The function $1/(s g+(1-s)d)$ is decreasing since
+$g\ge d$. Take the interval $[0,c]$ with
+$6c^2-8c^3+3c^4=m$, rounding $c$ upwards on the $2^{-40}$ grid
+using integer comparisons. Apply the same 16-panel rule on this
+interval. The integral of $s(1-2s)$ against $p(s)$ remains
+nonnegative, since clipping from the right removes the negative
+part first. Both modifications therefore preserve the shifted
+moment and variance inequalities below. The unshifted projection
+bound uses the selected rule at $g=f_k$.
 
 ## Using one shifted inverse moment
 

@@ -74,6 +74,105 @@ def algebra(xp):
     print('Tail algebra checks passed', flush=True)
 
 
+def geometry(xp):
+    """Repeated energies, all periodic triangulations and bands crossing the Fermi level."""
+    from fractions import Fraction as F
+    from types import SimpleNamespace
+    from band_geometry import Geometry, candidates, fraction, limit, neighbors
+    from band_moment import integrate, variance_data, variance_estimate
+    from band_tail_matrix import tangent, variance_form
+    from tetra_shift import DIAGONALS, occupied, tetrahedra
+    rng = np.random.default_rng(92173)
+    zero, one = F(0), F(1)
+    assert fraction(zero, (one, one, one), F(1, 2)) == F(5, 16)
+    assert fraction(one, (zero, one, one), F(1, 2)) == F(1, 16)
+    assert fraction(zero, (zero, zero, zero), zero) == 1
+    assert limit(zero) == 0 and limit(one) == 1
+    rec = np.eye(3)
+    rec[0, 1] = 1.e-14
+    assert candidates(rec, (1, 1, 1)) == [0, 1, 2, 3]
+    rec[0, 1] = .125
+    assert candidates(rec, (1, 1, 1)) == [0, 1]
+    rec[2, 1] = .125
+    assert candidates(rec, (1, 1, 1)) == [1]
+    for target in [F(1, 10**17), F(3, 5), F(10**18-1, 10**18)]:
+        def mass(x):
+            return 6*x**2-8*x**3+3*x**4
+        a = limit(target)
+        assert mass(a) >= target > mass(a-F(1, 1 << 40))
+    for mesh in [(1, 2, 4), (2, 2, 2), (3, 4, 3)]:
+        index = rng.permutation(np.prod(mesh)).reshape(mesh)
+        nt = index.size
+        rows = neighbors(index)
+        u = rng.integers(-2, 3, nt)
+        u[0] = 2
+        e = -np.abs(rng.normal(size=(nt, 5)))
+        e[:, 2] = u
+        e[:, 3] = 1.
+        e[0, 3] = -1.
+        e[:, 4] = 2.
+        model = SimpleNamespace(energy=e, mu=.5, ids=np.arange(nt), occ=5, skip=2, rec=np.eye(3),
+                                index=np.argsort(index.ravel(order='F')), mesh=mesh)
+        g = Geometry(model)
+        np.testing.assert_array_equal(rows, g.rows)
+        for t, diag in enumerate(DIAGONALS):
+            cells = tetrahedra(index, diag)
+            for i in [2, 3]:
+                p = np.sort(e[cells, i], axis=1)
+                test = [sum(fraction(F(float(e[k, i])), tuple(sorted(F(float(e[j, i])) for j in v)),
+                                     F(1, 2)) for v in rows[k, t])/24 for k in range(nt)]
+                np.testing.assert_allclose(float(sum(test)/nt), occupied(p, .5).mean(), atol=1.e-14)
+                for k, weight in enumerate(test):
+                    assert limit(weight) <= g.stop[i][k]
+        gaps = rng.uniform(.7, 4., size=(nt, 5))
+        x, w = np.polynomial.legendre.leggauss(80)
+        for k in [0, nt-1]:
+            f = gaps[k]
+            d, diam, rule = g.bounds(k, gaps, xp)
+            assert np.all(d >= gaps.min(axis=0)-1.e-14) and np.all(d <= f)
+            assert float(diam[-1]) == 0.
+            # Independent integration of the full-weight distribution with
+            # three separate neighbor floors, then average the other vertices.
+            s = (1+x)/2
+            quad = 6*w*s*(1-s)**2
+            q = gaps[rows[k], :2].reshape(4, 72, 2)
+            cap = sum(v/(b*f[:2]+(1-b)*q) for b, v in zip(s, quad)).mean(axis=1)
+            assert np.all(cap <= host(xp, diam[:2])+2.e-13)
+            stop = np.array([1., 1., *(float(g.stop[i][k]) for i in [2, 3, 4])])
+            eigen = np.column_stack((f, f*rng.uniform(1., 9., 5)))
+            src = rng.normal(size=eigen.shape)
+            y = src/(eigen+d[:, None])
+            def node(b, v):
+                s = ((1+b)*stop/2)[:, None]
+                return 6*stop[:, None]*v*s*(1-s)**2/(s*eigen+(1-s)*d[:, None])
+            truth = np.sum(src**2*sum(map(node, x, w)), axis=1)
+            # For full bands use the actual neighbor harmonic mean in the
+            # reference, even if it is higher than this vertex's gap.
+            mean = 1./np.max(np.mean(1./q, axis=1), axis=0)
+            truth[:2] = np.sum(src[:2]**2*sum(v/(b*eigen[:2]+(1-b)*mean[:, None])
+                                               for b, v in zip(s, quad)), axis=1)
+            b, v, f, d = map(xp.asarray, [src, y, f, d])
+            mass = xp.sum(b*b, axis=1)
+            first = xp.sum(b*v, axis=1)
+            z = xp.zeros_like(mass)
+            data = variance_data(b, v, 0*b, z, 0., f+d, xp)
+            est = variance_estimate(mass, data, f, d, xp, rule)
+            main = integrate(mass, first, d, xp, rule)
+            assert np.all(host(xp, main)+1.e-12 >= truth)
+            assert np.all(host(xp, est)+1.e-12 >= truth)
+            left, (s2, weight) = [host(xp, a) for a in rule]
+            nodes = .5*s2[:, :, None]
+            radau = (left/host(xp, d))[:, None]+np.sum(
+                weight[:, :, None]/(nodes*eigen[None]+(1-nodes)*host(xp, d)[None, :, None]), axis=0)
+            np.testing.assert_allclose(host(xp, est), np.sum(radau*src**2, axis=1), atol=1.e-12)
+            mat = mass[:, None, None]
+            ev = tangent(mat, first[:, None, None], d, xp, rule)
+            check = variance_form(b[None], mat, v[None], 0*b[None], z[None], 0., f, d, xp, rule)
+            for a, other in [(ev, main), (check, est)]:
+                np.testing.assert_allclose(host(xp, a[:, 0, 0]), host(xp, other), atol=1.e-12)
+    print('Clipped tetrahedron checks passed', flush=True)
+
+
 def moments(xp):
     """Check the shifted majorant, compression leak term and both solves."""
     from band_moment import bound, integrate
@@ -251,13 +350,14 @@ def matrix_scan(src, helper, folder, xp):
     c[4] = c[0]-c[1]+.3*c[3]
     np.save(basis, c)
     doc = sub.run(src, [3]*3, 2.71, helper, basis, iterations=1, batch=3,
-                  field_batch=3, final_batch=3, tail_edge_ry=1.6, xp=xp)
+                  field_batch=3, final_batch=3, tail_edge_ry=1.6, tail_geometry=True, xp=xp)
     def value(p):
         t = w4.run(p, [3]*3, xp=np)['W']
         m = np.einsum('aij,ijkl,bkl->ab', c, t, c).real
         return (m+m.T)*.5
     old = value(src)
     t = doc['band_tail']
+    assert t['tail_geometry']['diagonals'] == [1, 2, 3, 4]
     for n in (8, 9, 10):
         actual = value(folder/f'large/b{n}')
         verify(t['target'], actual)
@@ -286,6 +386,13 @@ def synthetic(work, args, xp):
                         dielectric_columns=4, tail_edge_ry=1.6, xp=xp)
         check(doc, [form(y) for y in ref], 'assumed', f'SYNTHETIC_{contrast}')
         assert doc['band_tail']['optical_velocity'] == 'kinetic'
+        if contrast is None:
+            tight = probe.run(src, [3]*3, 2.71, args.weights, orbital=1, iterations=it,
+                              batch=3, field_batch=3, gcr=it, final_batch=step,
+                              dielectric_columns=4, tail_edge_ry=1.6, tail_geometry=True, xp=xp)
+            check(tight, [form(y) for y in ref], 'assumed', 'SYNTHETIC_GEOMETRY')
+            assert 0 < tight['band_tail']['tail_geometry']['vertex_caps']['4']['mean_mass'] < 1
+            assert tight['band_tail']['interval_eV'][0] > doc['band_tail']['interval_eV'][0]
     rejected(lambda: probe.run(src, [3]*3, 2.71, args.weights, tail_edge_ry=1.6, tail_steps=2, xp=xp),
              'require positive')
     rejected(lambda: probe.run(src, [3]*3, 2.71, args.weights, tail_edge_ry=1.6, tail_variance=True, xp=xp),
@@ -401,8 +508,15 @@ def silicon(root, args, xp):
         check(refined, ref, 'QE point reports', f'SILICON_VARIANCE_{n}')
         lo, hi = refined['band_tail']['interval_eV']
         assert refined['band_tail']['tail_variance'] and left-1.e-12 <= lo <= hi <= right+1.e-12
+        tighter = probe.run(here, [3]*3, 2.71, args.weights, iterations=0, tail_audit=parts, tail_qe=root,
+                            tail_steps=8, tail_variance=True, tail_geometry=True, batch=3, field_batch=2,
+                            final_batch=7 if n == 14 else 0, xp=xp)
+        check(tighter, ref, 'QE point reports', f'SILICON_GEOMETRY_{n}')
+        low, high = tighter['band_tail']['interval_eV']
+        assert tighter['band_tail']['tail_geometry']['diagonals'] == [4]
+        assert high-low < hi-lo
         full = sub.run(here, [3]*3, 2.71, args.weights, basis, iterations=0, tail_audit=parts, tail_qe=root,
-                       tail_steps=8, tail_variance=True, batch=3, field_batch=2,
+                       tail_steps=8, tail_variance=True, tail_geometry=True, batch=3, field_batch=2,
                        final_batch=7 if n == 14 else 0, xp=xp)
         assert full['band_tail']['tail_variance']
         for value in ref:
@@ -457,6 +571,7 @@ def main():
         if key.startswith('RESPACK_'):
             del os.environ[key]
     algebra(xp)
+    geometry(xp)
     moments(xp)
     variance(xp)
     matrices(xp)

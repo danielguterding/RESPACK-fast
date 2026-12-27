@@ -54,7 +54,7 @@ def moment_form(src, y, residual, leak, coupling, lower, xp):
             +cost[:, None, None]*xp.eye(dim))
 
 
-def variance_form(src, mass, y, residual, leak, coupling, f, d, xp=np):
+def variance_form(src, mass, y, residual, leak, coupling, f, d, xp=np, rule=None):
     """Use one real scale per state and node, chosen by the sum over basis columns."""
     from band_moment import balances
     h = src-residual-(f+d)[None, :, None]*y
@@ -68,17 +68,17 @@ def variance_form(src, mass, y, residual, leak, coupling, f, d, xp=np):
     cross = gram(src, h, xp)-(err*sn)[:, None, None]*unit
     norm2 = hh+(err*(2*hn+err))[:, None, None]*unit
     energy = gram(y, h, xp)+(eps*(hn+coupling*yn))[:, None, None]*unit
-    a, b, c, e = balances(trace(cross, xp), trace(norm2, xp), trace(energy, xp), f, d, xp)
+    a, b, c, e = balances(trace(cross, xp), trace(norm2, xp), trace(energy, xp), f, d, xp, rule)
     return (a[:, None, None]*mass-b[:, None, None]*cross
             +c[:, None, None]*norm2+e[:, None, None]*energy)
 
 
-def tangent(mass, inverse, d, xp):
+def tangent(mass, inverse, d, xp, rule=None):
     """A positive affine majorant for the shifted vertex rule, shared by every mixture."""
     from band_moment import rule_arrays
     m, r = trace(mass, xp), trace(inverse, xp)
     y = xp.clip(2*d*r/xp.where(m > 0., m, 1.), 0., 1.)
-    a, c, w, den = rule_arrays(y, xp)
+    a, c, w, den = rule_arrays(y, xp, rule)
     h = w/den**2
     intercept = a+xp.sum(h*(1-c), axis=0)*y*y
     slope = xp.sum(h*c, axis=0)
@@ -86,11 +86,12 @@ def tangent(mass, inverse, d, xp):
     return (xp.maximum(intercept, 0.)/d)[:, None, None]*mass+2*slope[:, None, None]*inverse
 
 
-def weighted(vertex, body, amps, sl, gap):
+def weighted(vertex, body, amps, sl):
     """Shifted calculation for one sign, arm and occupied tile."""
     xp, solver = vertex.op.xp, vertex.solver
     dim, n, ng = body.shape
-    d = xp.asarray(gap[sl])
+    d = xp.asarray(vertex.gap[sl])
+    rule = None if vertex.rule is None else tuple(t[..., sl] for t in vertex.rule)
     lower = xp.asarray(vertex.local[sl])+d
     energy = xp.asarray(vertex.initial[sl])-d
     if vertex.optical is not None:
@@ -101,9 +102,9 @@ def weighted(vertex, body, amps, sl, gap):
     y, r, leak = y.reshape(body.shape), r.reshape(body.shape), leak.reshape(dim, n)
     inverse = moment_form(body, y, r, leak, solver.coupling, lower, xp)
     mass = gram(body, body, xp)
-    estimate = tangent(mass, inverse, d, xp)
+    estimate = tangent(mass, inverse, d, xp, rule)
     if solver.variance:
-        other = variance_form(body, mass, y, r, leak, solver.coupling, xp.asarray(vertex.local[sl]), d, xp)
+        other = variance_form(body, mass, y, r, leak, solver.coupling, xp.asarray(vertex.local[sl]), d, xp, rule)
         use = trace(other, xp) < trace(estimate, xp)
         estimate = xp.where(use[:, None, None], other, estimate)
     if vertex.optical is not None:
@@ -178,7 +179,7 @@ class MatrixTail(BandTail):
                     mass = coherent_form(body, head, xp)*v.diameter[sl, None, None]
                     del head
                     if v.solver is not None:
-                        other = weighted(v, body, amps, sl, self.gaps)
+                        other = weighted(v, body, amps, sl)
                         # Select one whole inequality per initial state.
                         # Taking minima element by element would be unsound.
                         choose = trace(other, xp) < trace(mass, xp)
