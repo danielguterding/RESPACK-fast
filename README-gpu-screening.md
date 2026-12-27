@@ -483,3 +483,36 @@ dispatch, checks and scheduling are in `chi_fast.f90`, `chiqw.F`,
 `chi_gpu_stub.c` in the same directory.
 Its `CMakeLists.txt` links cuSOLVER in CUDA builds and provides
 `local-tools/check_gpu_screening.c` as an optional test.
+
+## Reproducing early validation builds
+
+The branch history includes the exact sources of the earlier CUDA
+experiments. Use the branch tip for new calculations. The old builds
+used different interfaces, had more restrictive input assumptions and
+predate subsequent fixes. They are kept for comparison only.
+
+Each row identifies a complete Git tree. For example, use
+`git worktree add --detach ../respack-early 1bf4b6640867`
+to inspect the original inverse path without changing a current build.
+Use a full clone for these historical checks. No run data or binaries
+are needed to extract the source.
+
+| Validation build | Revision | Change under test |
+| --- | --- | --- |
+| 2518 | `c2e8e92e0145` | Static Gamma head |
+| 2527 | `1bf4b6640867` | Checked inverse |
+| 2556 | `18541ef25b06` | Incremental susceptibility |
+| 2606 | `c32e7bf2f3dc` | Nonlocal velocity |
+| 2642 | `71e7719a8e74` | Larger band windows |
+| 2792 | `204540fcec04` | Occupation threshold update |
+| 2843 | `e041240ee44a` | Static tetrahedron integral, first build |
+| 2844 | `ed90da2c9aab` | Static tetrahedron integral, revised diagnostic |
+| Port 1 | `dcfc8cf0504a` | CUDA kernels before adding the test target |
+| Port 2 | `5b2dd5f3c941` | Same kernels with the test target |
+| Four-index preview | `89cc1b7de33c` | First GPU contraction script |
+
+The first eight snapshots were reconstructed from the generated build
+sources on `ae97867`. The two ports and the four-index preview use
+`293eaa1` as their base. The original source bytes are preserved,
+including fixed-form formatting. The history merge retains the maintained
+implementation and adds only this index to the working tree.
