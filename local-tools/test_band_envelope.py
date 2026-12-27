@@ -30,11 +30,14 @@ def bracket(a, changes, ratio, phase, xp):
     y = np.linalg.inv(a+sum(changes))
     checked = env.compare(xp.asarray(x), xp.asarray(y), ratio, xp)
     alpha = env.multiplier(ratio, phase)
+    beta = env.multiplier(ratio, phase, forward=True)
     t = Fraction(ratio)-1
     s = Fraction(phase)**2
     if checked['margin'] <= 0 or Fraction(alpha) < t*(1+s)/(1-t*s):
         raise AssertionError('Unchecked constants')
-    return herm(y)-alpha*gain(y), herm(x)+gain(x)
+    if not t*(1+s)/(1+t*(1+s)) <= Fraction(beta) < 1:
+        raise AssertionError('Unchecked forward coefficient')
+    return herm(y)-alpha*gain(y), herm(x)+beta*gain(x)
 
 
 def matrices(xp):
@@ -47,7 +50,12 @@ def matrices(xp):
             f, g = draw(n), draw(n)
             a = np.eye(n)+.1*f.conj().T@f+.15j*g.conj().T@g
             shells = [.03*(1+1j*phase*(-1)**j)*v[:, None].conj()*v for j, v in enumerate(draw(5))]
-            lo, hi = bracket(a, shells, 2., phase, xp)
+            # Use a near-limiting ratio. This also probes the improved upper side.
+            e0 = np.linalg.inv(herm(np.linalg.inv(a)))
+            l = np.linalg.cholesky(herm(np.linalg.inv(a+sum(shells))))
+            f = np.linalg.inv(l)
+            ratio = float(np.linalg.eigvalsh(f@e0@f.conj().T)[-1]+1.e-6)
+            lo, hi = bracket(a, shells, ratio, phase, xp)
             pairs += 1
             for mask in range(32):
                 y = herm(np.linalg.inv(a+sum(b for j, b in enumerate(shells) if (mask >> j) & 1)))
@@ -125,6 +133,7 @@ def integration(program, launcher, gpu, xp):
         doc = env.run(first, last, [3]*3, helper, stream=True, batch=2, xp=xp)
         if (len(doc['block_q']) != 16 or min(doc['block_margin']) <= 0
                 or sum(doc['block_transitions']) != 16*27*4*3 or not 0 < max(doc['block_phase']) < .01
+                or not .2 < doc['forward_multiplier'] < .2001
                 or not 0 < max(doc['lower_error_eV'], doc['upper_error_eV']) < 1.e-8):
             raise AssertionError('Incomplete block checks')
         for n in range(7, 11):

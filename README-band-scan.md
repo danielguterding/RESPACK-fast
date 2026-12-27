@@ -264,9 +264,8 @@ helper comes from the same build as `calc_chiqw`. One shared set of
 Wannier density products is used for both endpoints. Use `--scratch`
 for the temporary products and weights and `--velocity` for a relocated
 velocity file covering both checkpoints. The ratio is a **trial**
-for the matrix test below. A smaller successful value gives a tighter
-lower bound. If the check fails, try a larger value or a shorter band
-range. Budget at least six complex square matrices of the largest order
+for the matrix test below. A smaller successful value tightens both
+bounds. If the check fails, try a larger value or a shorter band range. Budget at least six complex square matrices of the largest order
 plus panels, work space and library overhead. This test needs complete
 inverse blocks. It does not construct an intermediate inverse.
 
@@ -302,9 +301,11 @@ with Hermitian $H_j,K_j$ for the earlier and later endpoint $j=0,1$.
 Assume $H_j\succ0$. For an intermediate dielectric $A$ assume
 
 $$
- \mathcal H(A-A_0)\succeq 0,\qquad
- A_1-A=C^\dagger(I+iT)C,\qquad T=T^\dagger,\quad \|T\|\le\kappa.
+ A-A_0=B^\dagger(I+iS)B,\qquad
+ A_1-A=C^\dagger(I+iT)C,
 $$
+
+where $S,T$ are Hermitian with norms at most $\kappa$.
 
 These conditions hold in exact arithmetic for a fixed sum of
 transition outer products with added coefficients $w$ satisfying
@@ -344,20 +345,48 @@ by $Q^\dagger,Q$. On a column $x$ use $p=CH_1x$, $s=CK_1x$.
 The real part of $(p-is)^\dagger Q(p+is)$ is at least
 $-\|s\|^2/(d-m)$. This follows by bounding the product of the
 two norms by half the sum of their squares. Since
-$\|s\|^2\le m\,x^\dagger P_1x$, the combined result is
+$\|s\|^2\le m\,x^\dagger P_1x$, the largest dip below the
+last form is bounded by $mP_1/(d-m)$.
+
+For the other direction the same endpoint comparison implies
+$\mathcal H(A_1)\preceq\lambda\mathcal H(A_0)$. Thus
+$B^\dagger B\preceq(\lambda-1)\mathcal H(A_0)
+\preceq(\lambda-1)H_0^{-1}$. This time
 
 $$
- \boxed{H_1-\frac{(\lambda-1)(1+\kappa^2)}
- {1-(\lambda-1)\kappa^2}\,P_1
- \ \preceq\ \mathcal H(A^{-1})\ \preceq\ H_0+P_0 .}
+ X_0-A^{-1}=X_0 B^\dagger Q_0 B X_0,\qquad
+ Q_0^{-1}=(I+iS)^{-1}+B X_0 B^\dagger.
 $$
 
-The upper side uses ordinary passivity from the first endpoint.
-The coefficient on the lower side is computed as a rational number
-from the chosen binary64 constants and rounded upwards. The largest
-coefficient over the blocks suffices for the summed tensor, since
-each exact $P_1$ is positive semidefinite. The three optical
-directions are treated independently before averaging.
+Put $R=dI+B H_0 B^\dagger$. Since $\mathcal H(Q_0^{-1})\succeq R$,
+$\|I-2R^{1/2} Q_0 R^{1/2}\|\le1$. Applying the previous argument
+with $R^{-1/2}B$ in place of $C$ bounds the rise above the first
+form by $K_0 B^\dagger R^{-1} B K_0$. With $Z=B H_0^{1/2}$,
+
+$$
+ Z^\dagger(dI+ZZ^\dagger)^{-1}Z
+ =Z^\dagger Z(dI+Z^\dagger Z)^{-1}
+ \preceq\frac{\lambda-1}{d+\lambda-1}\,I,
+$$
+
+since each eigenvalue of $Z^\dagger Z$ is between zero and
+$\lambda-1$. Combining both sides and writing $t=\lambda-1$ gives
+
+$$
+ \boxed{H_1-\frac{t(1+\kappa^2)}{1-t\kappa^2}\,P_1
+ \ \preceq\ \mathcal H(A^{-1})\ \preceq\
+ H_0+\frac{t(1+\kappa^2)}{1+t(1+\kappa^2)}\,P_0 .}
+$$
+
+Both coefficients are computed as rational numbers from the chosen
+binary64 constants and rounded upwards. Use the maximum of each
+coefficient over the blocks for the summed tensor, since each
+exact $P_j$ is positive semidefinite. The archive reports these
+values in `multiplier` and `forward_multiplier` respectively.
+For example at $\lambda=1.25$ and $\kappa\le 0.006$, the rise
+is bounded by $0.200006\,P_0$ instead of the full passive allowance
+$P_0$. The three optical directions are treated independently
+before averaging.
 
 ### What the checks verify
 

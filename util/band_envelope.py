@@ -24,13 +24,14 @@ from scan_bands import digest
 from static_response import Model, translated
 
 
-def multiplier(ratio, phase):
-    """Round the multiplier of the late absorptive allowance upwards."""
+def multiplier(ratio, phase, *, forward=False):
+    """Round either multiplier of an endpoint absorptive allowance upwards."""
     require(1 < ratio <= 2**20 and 0 <= phase < 1.e8, 'Invalid ratio or phase bound')
     t = Fraction(float(ratio))-1
     s = Fraction(float(phase))**2
     require(t*s < 1, 'Reduce the ratio or subdivide this band interval')
-    return float(np.nextafter(float(t*(1+s)/(1-t*s)), np.inf))
+    value = t*(1+s)/(1+t*(1+s) if forward else 1-t*s)
+    return float(np.nextafter(float(value), np.inf))
 
 
 def cholesky(a, xp):
@@ -145,6 +146,7 @@ def scan_pair(old, new, program, ratio, scratch, xp):
         count = w[old.n-new.skip:].size
         del w
         alpha = multiplier(ratio, phase)
+        beta = multiplier(ratio, phase, forward=True)
         for axis, (p, r) in enumerate(zip(early.blocks, late.blocks), 1):
             print(f'Pair q={iq} axis={axis} phase bound={phase:.6g}', flush=True)
             x = w4.inverse(replace(early, blocks=[p]), xp)
@@ -152,12 +154,13 @@ def scan_pair(old, new, program, ratio, scratch, xp):
             record = compare(x, y, ratio, xp)
             del x, y
             w4.clear(xp)
-            yield dict(q=iq, axis=axis, phase=phase, transitions=count, multiplier=alpha, **record)
+            yield dict(q=iq, axis=axis, phase=phase, transitions=count, multiplier=alpha,
+                       forward_multiplier=beta, **record)
 
 
-def bounds(early, late, alpha):
+def bounds(early, late, alpha, beta=1.):
     """Return Hermitian lower and upper correction forms with scalar allowances."""
-    require(np.isfinite(alpha) and alpha >= 0 and
+    require(np.isfinite(alpha) and alpha >= 0 and 0 <= beta <= 1 and
             all(np.array_equal(early[k], late[k]) for k in ('mesh', 'grid', 'orbitals'))
             and not np.any(early['passive_tilt']) and not np.any(late['passive_tilt']),
             'Expected the same products and untilted endpoint calculations')
@@ -175,7 +178,7 @@ def bounds(early, late, alpha):
         return h, error
 
     lo, el = endpoint(late, -alpha)
-    hi, eh = endpoint(early, 1.)
+    hi, eh = endpoint(early, beta)
     return dict(lower=lo, upper=hi, lower_error_eV=el, upper_error_eV=eh)
 
 
@@ -221,15 +224,16 @@ def run(first, last, mesh, program, *, ratio=1.25, selection=None, batch=1,
     fingerprint = [identities(m) for m in (old, new)]
     checks = list(scan_pair(old, new, program, ratio, scratch, xp))
     alpha = max(b['multiplier'] for b in checks)
+    beta = max(b['forward_multiplier'] for b in checks)
     results = common_products(old, new, selection, batch, scratch, stream, xp)
     require(all(len(r['passive_margin']) == len(checks) for r in results), 'Missing inverse')
     require(fingerprint == [identities(m) for m in (old, new)] and digest(program) == helper
             and all(m.verify() == m.fingerprints for m in (old, new)), 'Changed input during comparison')
     early, late = results
-    result = bounds(early, late, alpha)
+    result = bounds(early, late, alpha, beta)
     return dict(**result, V=early['V'], W_first=early['W'], W_last=late['W'],
                 bands=[old.n, new.n], mesh=old.mesh, grid=early['grid'], orbitals=early['orbitals'],
-                overlap_error=early['overlap_error'], ratio=ratio, multiplier=alpha,
+                overlap_error=early['overlap_error'], ratio=ratio, multiplier=alpha, forward_multiplier=beta,
                 inverse_sha256=fingerprint, weights_sha256=helper,
                 manifest_sha256=[m.fingerprints['band-sum.json'] for m in (old, new)],
                 unit='eV', **{'block_'+k: [row[k] for row in checks] for k in checks[0]})
