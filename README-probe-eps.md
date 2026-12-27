@@ -48,6 +48,118 @@ runs once per irreducible point. Avoid an MPI launcher around the probe.
   and exits with code 2 if this precision is missed. A small radius
   can accompany a large physical change.
 
+## Several densities and all their cross terms
+
+[`probe_subspace.py`](util/probe_subspace.py) tests a set of Hermitian
+density matrices together. It encloses the interaction of **every
+real linear combination** in their span. To use the first two diagonal
+densities and the real part of their transition density in a calculation
+with six Wannier orbitals, create a stack in the full order of `dat.wan`.
+
+```bash
+python3 - <<'PY'
+import numpy as np
+c = np.zeros((3, 6, 6))
+c[0, 0, 0] = c[1, 1, 1] = 1.
+c[2, 0, 1] = c[2, 1, 0] = .5
+np.save('basis.npy', c)
+PY
+python3 util/probe_subspace.py scan/b800 basis.npy matrix.json \
+  --mesh 3 3 3 --cutoff 16 --iterations 6 --gcr 3 \
+  --field-batch 4 --dielectric-columns 1024 --goal-mev 0.01
+```
+
+Each input is Hermitian and has the [single-density
+convention](#general-orbital-products). Only the symmetrized real
+quadratic form is estimated. This includes $U_{11}$, $U_{22}$,
+their mutual direct term and the coupling of each density to the
+transition product. For real orbitals the last diagonal term is
+$W_{1221}$. A net charge, a neutral difference and any signed
+combination of these three shapes can be evaluated from one report.
+The optical head is kept separate from the regular part of the density.
+Its matrix is proportional to the outer product of the charges.
+
+For each of `source`, `target` and `change` let $C$ and $E$ be the
+reported `center_eV` and `radius_eV`. The matrix $M$ of the true
+quadratic form obeys, in exact arithmetic,
+
+$$
+ C-E\preceq M\preceq C+E.
+$$
+
+These are matrix inequalities. To evaluate the change of
+$(U_{11}+U_{22}-2V_{12})/2$ in the example, use
+
+```python
+import json
+import numpy as np
+with open('matrix.json') as f:
+    data = json.load(f)
+assert data['complete']
+c, e = (np.array(data['change'][k]) for k in ('center_eV', 'radius_eV'))
+u = np.array([1., -1., 0.])/np.sqrt(2.)
+print(u @ (c-e) @ u, u @ (c+e) @ u)
+```
+
+For an off-diagonal entry use $|M_{ij}-C_{ij}|\le\sqrt{E_{ii}E_{jj}}$.
+In particular $|E_{ij}|$ alone is insufficient. The largest eigenvalue
+of $E$ bounds the error for **unit coefficient vectors** and gives the
+reported `half_width_meV` after unit conversion. No normalization of
+the supplied shapes is imposed. The interval `unit_mixture_range_eV`
+uses the smallest eigenvalue of $C-E$ and the largest of $C+E$.
+It describes variation across all unit mixtures, which can be much
+larger than the numerical error. A negative upper endpoint for `change`
+means every nonzero mixture in the given basis decreases between the
+two cutoffs.
+
+### Why the matrix estimate works
+
+Apply the [two-residual estimate](#residual-calculation) to a mixture
+with coefficient vector $u$. Scale the columns by the square root of
+each positive star and direction weight. Denote the two residual
+matrices for member $j$ by $R_j,S_j$. Set
+$P=\sum_j\operatorname{Re}(R_j^\dagger R_j)$ and
+$Q=\sum_j\operatorname{Re}(S_j^\dagger S_j)$.
+For a lower bound $a>0$ on the Hermitian part of the dielectric, the
+error in this mixture is bounded by
+
+$$
+ \frac{\sum_j\|R_j u\|\|S_j u\|}{2a}
+ \le \frac{\sqrt{(u^TPu)(u^TQu)}}{2a}
+ \le u^T\frac{tP+Q/t}{4a}u .
+$$
+
+Any $t>0$ works. Use $t=\sqrt{\operatorname{tr}Q/\operatorname{tr}P}$
+to minimize the trace when both traces are positive. Otherwise use
+one. The program stores both Gram matrices, $t$ and $a$ per direction.
+The center is the symmetric real part of the matrix expression for the
+scalar center. Select a whole matrix estimate from one fresh residual
+evaluation in each direction. Adding their radii preserves the order
+bounds. For a difference of two cutoffs add both radii as well.
+
+Use this for small subspaces. The program transforms the active
+orbitals once, evaluates one external product at a time and stores
+the retained Fourier samples on the host. The potentials, accumulated
+responses and GCR history scale with the number of input densities
+and members of the star. [Tiling](#tiling-the-dielectric-action)
+controls the additional projection workspace. As in the scalar
+probe, `--q` gives a partial contribution and exit code 2 reports
+a missed precision goal. GCR defaults to a restart interval of three
+here. The matrix probe compares just the two specified cutoffs.
+Use the scalar `--sweep` to test intervening cutoffs.
+
+These intervals measure solve residuals. Floating-point roundoff, basis
+errors and changes of spectrum or Hamiltonian remain separate. A test
+against complex nonnormal matrices and two independent dense RESPACK
+calculations is available with
+
+```bash
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+  python3 local-tools/test_probe_subspace.py --program build/cpu/src/chiqw/calc_chiqw
+```
+
+Add `--cupy` to run the actions on one GPU.
+
 ## General orbital products
 
 To probe a real charge built from several orbitals, supply a Hermitian
