@@ -5,7 +5,7 @@ add_library(chiqw_com STATIC
   m_tetrahedron_fast.F chi_fast.f90 eps_async.f90 thread_util.c wfn_shared.f90)
 respack_no_lto(chi_fast.f90)
 if(RESPACK_CUDA)
-  target_sources(chiqw_com PRIVATE chi_gpu.cu)
+  target_sources(chiqw_com PRIVATE chi_gpu.cu tnn_head.cu)
   target_link_libraries(chiqw_com PUBLIC CUDA::cudart CUDA::cublas CUDA::cufft)
 elseif(RESPACK_HIP)
   # the CUDA source compiled as HIP; gpu_api.h maps the CUDA names onto HIP/hipFFT/hipBLAS

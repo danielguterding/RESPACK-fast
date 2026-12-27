@@ -1002,20 +1002,52 @@ contains
         end if
         tAbnd = tAbnd + omp_get_wtime() - ta0
         if (lq0) then
-          ! k.p G=0 elements, exactly as in the CPU phase A
+          block
+            use, intrinsic :: ieee_arithmetic
+            interface
+              function tnn_head(ng, ld, ni, nj, g, ci_in, cj_in, out) bind(c)
+                use, intrinsic :: iso_c_binding
+                integer(c_int), value :: ng, ld, ni, nj
+                real(c_double), intent(in) :: g(ng, 3)
+                complex(c_double_complex), intent(in) :: ci_in(ld, ni), cj_in(ld, nj)
+                complex(c_double_complex), intent(out) :: out(ni, nj, 3)
+                integer(c_int) :: tnn_head
+              end function
+            end interface
+            real(8), allocatable :: gvec(:, :)
+            complex(8), allocatable :: head_sum(:, :, :)
+            complex(8) :: direct(3)
+            real(8) :: err
+            integer :: ngp, ixg, probe
+            ngp = NG0(ik)
+            if (ngp /= NG0(ikq) .or. ikq /= ik) error stop 'unexpected k+q at Gamma'
+            allocate(gvec(ngp, 3), head_sum(nti, ntj, 3))
+            do ixg = 1, ngp
+              gvec(ixg, :) = dble(KG0(1,ixg,ik))*b1(:) + dble(KG0(2,ixg,ik))*b2(:) + dble(KG0(3,ixg,ik))*b3(:)
+            end do
+            rcg = tnn_head(ngp, NTG, nti, ntj, gvec, cI, cJ, head_sum)
+            call gpu_check(rcg, 'tnn_head')
+            if (.not. all(ieee_is_finite(abs(head_sum)))) error stop 'nonfinite TNN q=0'
+            err = 0.d0
+            do probe = 1, 3
+              lp = 1 + (np - 1)*(probe - 1)/2
+              direct = zzero
+              do ixg = 1, ngp
+                direct = direct + gvec(ixg, :)*conjg(cI(ixg, pil(lp)))*cJ(ixg, pjl(lp))
+              end do
+              err = max(err, maxval(abs(direct - head_sum(pil(lp), pjl(lp), :))))
+            end do
+            if (.not. ieee_is_finite(err) .or. err > 1.d-10) error stop 'TNN q=0 discrepancy'
+            if (verbose) write(6,'(a,i5,a,es12.4)') ' tnn_head: k=', ik, ' sample error=', err
           !$omp parallel do schedule(dynamic,16)
           do lp = 1, np
             block
-              integer :: jb, ib, ix, row, igg
+              integer :: jb, ib, ix, row
               complex(8) :: sumv(3), vm(3), nlvm(3)
-              real(8) :: gv(3), del
+              real(8) :: del
               jb = tj(pjl(lp)); ib = ti(pil(lp))
               row = ik + NTK*(lp - 1)
-              sumv = zzero
-              do igg = 1, NG0(ik)
-                gv(:) = dble(KG0(1, igg, ik))*b1(:) + dble(KG0(2, igg, ik))*b2(:) + dble(KG0(3, igg, ik))*b3(:)
-                sumv(:) = sumv(:) + gv(:)*conjg(cI(igg, pil(lp)))*cJ(igg, pjl(lp))
-              end do
+              sumv = head_sum(pil(lp), pjl(lp), :)
               vm(:) = sumv(:)*zimag
               del = E_VIR(ib, numirr(ikq)) - E_OCC(jb, numirr(ik))
               if (abs(del) < delt) del = delt
@@ -1028,6 +1060,7 @@ contains
             end block
           end do
           !$omp end parallel do
+          end block
         end if
         ta0 = omp_get_wtime()
         rcg = chi_gpu_pairs(ik - 1, NTK, 0, ntj, scl)
