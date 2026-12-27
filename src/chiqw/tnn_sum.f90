@@ -10,6 +10,7 @@ subroutine tnn_begin(nband, nocc, skip, nvir, nf, crpa, groups, inside)
   read(s,*) base
   if (groups /= 1 .or. nf /= 1 .or. crpa /= 1) error stop 'require one group and static band-cRPA'
   if (skip+nvir /= nband .or. nocc > nband .or. nocc < 1) error stop 'inconsistent band ranges'
+  if (base/=0.or.skip/=290.or.nocc/=292) error stop 'different Fermi surface'
   if (base /= 0) then
     if (base < nocc .or. base >= nband .or. any(inside(base+1:nband) /= 2)) error stop 'require pure empty tail'
     skip = base
@@ -35,6 +36,8 @@ subroutine tnn_collect(iq, ng, axes, nband, chi)
   character(32) :: name, s
   call get_environment_variable('TNN_BASE_BANDS', s)
   read(s,*) base
+  if(base/=0) error stop 'do not skip occupied or unoccupied bands'
+  base=nband
   call get_environment_variable('TNN_SUM_OUT', child, status=stat)
   if (stat /= 0 .or. child(1:1) /= '/') error stop 'missing output path'
   write(name,'("/q",i3.3,".bin")') iq

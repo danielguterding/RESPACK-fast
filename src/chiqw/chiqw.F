@@ -1465,7 +1465,8 @@
 !constrained excitation 
          bci=EV_AVE(ib) 
          bcj=EO_AVE(jb) 
-         if(abs(bci-bcj)>=delta_ex)cycle 
+         if(abs(bci-bcj)>=delta_ex)cycle
+        if(bno-1+jb.le.290.and.N_docc+bnv-1+ib.gt.292)cycle 
 !--
 !         if(myrank.eq.0)then 
 !          write(6,*) abs(bci-bcj)*au,delta_ex*au  
@@ -1766,7 +1767,8 @@
 !constrained excitation 
         bci=EV_AVE(ib) 
         bcj=EO_AVE(jb) 
-        if(abs(bci-bcj)>=delta_ex)cycle 
+        if(abs(bci-bcj)>=delta_ex)cycle
+        if(bno-1+jb.le.290.and.N_docc+bnv-1+ib.gt.292)cycle 
 !--
 !        if(myrank.eq.0)then 
 !         write(6,*) abs(bci-bcj)*au,delta_ex*au  
