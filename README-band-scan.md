@@ -137,6 +137,10 @@ the energy window, start a fresh sum. Individual pair indices are
 omitted in checkpoint mode to limit log size. Ordinary runs keep
 their existing output.
 
+For norm-conserving QE inputs you can also [bound the last
+candidate band](README-qe-excitation.md) in advance using the
+kinetic spectrum, local potential and nonlocal coupling signs.
+
 In the small integration test, using 20 eV instead of the default
 excludes all transitions to bands 9 and 10. The results through
 8 and 10 then agree exactly on two CPU ranks, solely because the

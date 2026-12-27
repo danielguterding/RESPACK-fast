@@ -150,6 +150,7 @@ endif()
 install(FILES README.md README-zen-opt.md README-gpu.md README-gpu-screening.md
   README-w4-gpu.md README-band-scan.md README-reduce-eps.md README-velocity.md
   README-static-series.md README-probe-eps.md README-qe-extend.md README-qe-count.md
+  README-qe-excitation.md
   README-band-tail.md LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
 
 message(STATUS "Fortran compiler: ${CMAKE_Fortran_COMPILER_ID} ${CMAKE_Fortran_COMPILER_VERSION}")

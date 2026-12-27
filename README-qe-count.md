@@ -8,7 +8,9 @@ many possible cuts at once. The result is a list of common cuts for
 the [band scan](README-band-scan.md), a lower gap at each point, and
 a lower bound on the energy of **any** state orthogonal to the actual
 retained vectors. No statement about convergence of a dielectric
-matrix follows from counting alone.
+matrix follows from counting alone. To check a fixed excitation
+window, [reuse the point reports](README-qe-excitation.md) to
+limit how many more bands could pass the midpoint test.
 
 ## Running the check
 

@@ -34,6 +34,108 @@ def verify_intervals(folder, src, matrices):
     return counts.tolist()
 
 
+def verify_window(src, matrices, parts, xp, initial=3):
+    """Compare to explicitly ordered eigenvalues of each compressed Hamiltonian."""
+    from qe_excitation import window
+    eigen = []
+    for k, h in enumerate(matrices, 1):
+        _, x = src.states(k)
+        w = np.linalg.qr(x.T, mode='complete')[0][:, src.n:]
+        eigen.append(np.linalg.eigvalsh(w.conj().T@h@w))
+    e = np.array([a[:min(map(len, eigen))] for a in eigen])
+    lo = src.energy[:, :initial].min(0)+src.energy[:, :initial].max(0)
+    hi = .5*(e.min(0)+e.max(0))
+    gaps = abs(hi[:, None]-lo)
+    for cutoff in (8., 30., 50., 80., 120., 200.):
+        a = window(src, initial, cutoff)
+        b = window(src, initial, cutoff, parts)
+        c = window(src, initial, cutoff, parts, fourier=True, xp=xp)
+        passed = gaps < 2*cutoff/27.21151
+        assert c['last_possible'] <= b['last_possible'] <= a['last_possible']
+        for info in (a, b, c):
+            assert not passed[info['last_possible']-src.n:].any()
+            if info['guaranteed_pass']:
+                i, j = info['guaranteed_pass']
+                assert src.n < i <= j <= info['common_dimension'] and passed[i-src.n-1:j-src.n].all()
+        if cutoff == 80:
+            assert b['guaranteed_pass'] and b['proves_stop_before_dimension']
+            print('WINDOW', src.n, b['guaranteed_pass'], b['last_possible'],
+                  c['guaranteed_pass'], c['last_possible'], src.n+int(np.sum(passed.all(axis=1))),
+                  src.n+int(np.sum(passed.any(axis=1))))
+    rejected(lambda: window(src, src.n+1, 200.), 'initial bands')
+    rejected(lambda: window(src, initial, 0.), 'Invalid cutoff')
+    rejected(lambda: window(src, initial, 80., parts[:-1]), 'QE audit')
+
+
+def trace_counts(xp):
+    """Signed spectral counts with rectangular wave sets, nonuniform potential, and arbitrary frames."""
+    from qe_excitation import UNIT, Correlation, count, point_bounds, statistics, ticks
+    rng = np.random.default_rng(945173)
+    for shape in ((3, 5, 6), (7, 4, 3), (4, 4, 4)):
+        n = int(np.prod(shape))
+        inds = rng.choice(n, 47, replace=False)
+        basis = np.fft.ifftn(np.eye(n)[inds].reshape(len(inds), *shape), axes=(1, 2, 3))
+        f = basis.reshape(len(inds), n).T*np.sqrt(n)
+        t = rng.uniform(0., 10., len(inds))
+        table = ticks(t)
+        h = rng.normal(size=(len(t), 8))+1j*rng.normal(size=(len(t), 8))
+        y = np.linalg.qr(h, mode='complete')[0][:, 8:]
+        for v in (rng.normal(size=shape), np.ones(shape), np.zeros(shape)):
+            v.ravel()[1] -= 18.
+            stats = statistics(v)
+            field = Correlation(v, stats, xp), inds
+            ac = np.diag(t)+(f.conj().T*v.ravel())@f
+            e = np.linalg.eigvalsh(ac)
+            for limit in (-4, -1, 1, 3, 6, 9, 15):
+                upper = count(table, stats, (0, 0), limit*UNIT, True, field)
+                lower = count(table, stats, (0, 0), limit*UNIT, False, field)
+                assert lower <= int(np.sum(e < limit)) <= upper
+            record = point_bounds(table, stats, (0, 0), dict(start=-UNIT, common=5*UNIT, end=6*UNIT),
+                                  8, correlation=field)
+            compressed = np.linalg.eigvalsh(y.conj().T@ac@y)
+            assert record['end'] >= 8+int(np.sum(compressed <= 6))
+            assert record['common'] <= 8+int(np.sum(compressed < 5))
+            assert record['start'] > 8+int(np.sum(compressed <= -1))
+
+
+def variance_counts():
+    from fractions import Fraction as F
+    from qe_excitation import UNIT, count, excess, ranks, statistics, thresholds, ticks
+    rng = np.random.default_rng(133)
+    for n in (1, 5, 33, 99, 121):
+        t = rng.uniform(0., 25., n)
+        table = ticks(t)
+        v = rng.uniform(-5., 8., 2*n)
+        stats = statistics(v)
+        m = sum(map(F, v))/len(v)
+        assert stats['lower'] <= UNIT*m <= stats['upper']
+        assert stats['variance'] >= sum((UNIT*(F(a)-m))**2 for a in v)/len(v)
+        f = np.fft.fft(np.eye(2*n)[:, :n], axis=0)/np.sqrt(2*n)
+        b = rng.normal(size=(n, 3))+1j*rng.normal(size=(n, 3))
+        d = np.array([[-1., .17, .03], [.17, 1.5, 0.], [.03, 0., 0.]])
+        signs = ranks([(None, d[None])])
+        assert signs == (2, 2)
+        h = np.diag(t)+(f.conj().T*v)@f+b@d@b.conj().T
+        e = np.linalg.eigvalsh(h)
+        for level in range(-10, 31):
+            assert count(table, stats, signs, level*UNIT, False) <= np.sum(e < level)
+            assert count(table, stats, signs, level*UNIT, True) >= np.sum(e <= level)
+    constant = statistics(np.full(2, 1.5))
+    a = ticks(np.array([0., .5, 1.]))
+    assert count(a, constant, (0, 0), 2*UNIT, False) == 1
+    assert count(a, constant, (0, 0), 2*UNIT, True) == 2
+    assert statistics(np.full(65537, -256.))['variance'] == 0
+    for v in (1, 2**38, 2**50):
+        dist = np.array([-1, 0, 1, 71, 2**27, 2**30], dtype=np.int64)
+        exact = sum(F(v, v+max(0, int(x))**2) for x in dist)
+        assert excess(dist, v) >= exact//1
+    edge = thresholds(np.array([[0., .5], [0., .5]]), 27.21151)
+    assert edge['start'] > -UNIT and edge['common'] < 2*UNIT and edge['end'] > 3*UNIT
+    rejected(lambda: statistics(np.full(2, float('nan'))), 'Invalid grid')
+    rejected(lambda: ticks(np.array([np.inf])), 'Invalid kinetic')
+    rejected(lambda: ranks([(None, np.triu(np.ones((2, 2)))[None])]), 'symmetric')
+
+
 def small(root, xp):
     f, ref, matrices, _ = fixture(root)
     src = Source(root, f)
@@ -64,6 +166,7 @@ def small(root, xp):
     path.write_bytes(raw)
     doc = combine(src, out, parts[::-1], require_cut=[1, 5])
     counts = verify_intervals(out, src, matrices)
+    verify_window(src, matrices, parts, xp)
     assert counts == [1, 2, 3, 4, 5] and doc['count'] == 5
 
     # Every residual can be excellent even when the first eigenvector is missing.
@@ -139,6 +242,7 @@ def silicon(root, args, xp):
     combine(src, out, parts, require_cut=[4, 14])
     counts = verify_intervals(out, src, matrices)
     assert counts == [1, 4, 8, 11, 14], counts
+    verify_window(src, matrices, parts, xp, 4)
     print('SI_COUNTS', counts)
     print((out/'cuts.tsv').read_text(), end='')
 
@@ -157,6 +261,8 @@ if __name__ == '__main__':
     else:
         xp = np
     integers()
+    variance_counts()
+    trace_counts(xp)
     with tempfile.TemporaryDirectory() as tmp:
         small(Path(tmp).resolve(), xp)
     if all(args):

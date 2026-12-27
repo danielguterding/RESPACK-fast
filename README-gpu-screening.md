@@ -30,7 +30,9 @@ For increasing band limits,
 additional transitions. To [generate more empty states](README-qe-extend.md)
 at fixed potential use the optional norm-conserving QE solver.
 To check a computed prefix for missing lower states, [count the
-levels](README-qe-count.md) using the same potential export.
+levels](README-qe-count.md) using the same potential export. To plan
+how many bands can pass a fixed energy window, [bound the last
+candidate](README-qe-excitation.md) before generating any new states.
 The [empty-band tail test](README-band-tail.md) uses these levels to
 bound both directions of the change in a charge interaction, including
 a simultaneous increase in the dielectric cutoff. With a shifted
