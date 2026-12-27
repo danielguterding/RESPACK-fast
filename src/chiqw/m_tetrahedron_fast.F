@@ -654,7 +654,7 @@
             ggk(i4)=-dcmplx(sum((ee2-ee1)*dwgt(:,i4,i3)),-delt)
           end do
           if(ne.ne.1.or.em(1).ne.(0.d0,0.d0))
-     $       error stop 'TNN private static integral at nonzero frequency'
+     $       error stop 'TNN static integral at nonzero frequency'
           call tnn_static_gap(-dble(ggk),delt,0,xxo(1,:))
           do i4=1,4; do i5=1,4
              xo(1,imt1(i5,i1))=xo(1,imt1(i5,i1))
