@@ -167,7 +167,7 @@ class MatrixTail(BandTail):
         return dict(field_strength_eV=strength.tolist(), lower_scale=a.tolist(), upper_scale=b.tolist(),
                     lower_correction_eV=lo.tolist(), upper_correction_eV=hi.tolist())
 
-    def summary(self, blocks, bare, center, err, interval):
+    def summary(self, blocks, bare, source_center, err, interval):
         lo, hi = bare.copy(), bare.copy()
         for block in blocks:
             for row in block['directions']:
@@ -176,4 +176,4 @@ class MatrixTail(BandTail):
                 hi += item['upper_correction_eV']
         mid, rad = (lo+hi)/2, (hi-lo)/2
         return dict(**self.metadata(), matrix_sha256=digest(Path(__file__)),
-                    target=interval(mid, rad), change=interval(mid-bare-center, rad+err))
+                    target=interval(mid, rad), change=interval(mid-source_center, rad+err))

@@ -108,6 +108,42 @@ def restricted(low, high, dest):
                 record(f, v[np.ix_(idx, idx)].astype('<c16').tobytes())
 
 
+def matrix_test(base, small, high, fixed, helper, xp):
+    """Compare two complete support matrices including charged and neutral mixtures."""
+    from test_probe_subspace import verify
+    import probe_subspace as sub
+    basis = base/'densities.npy'
+    c = np.zeros((3, 3, 3), complex)
+    c[0, 0, 0] = c[1, 1, 1] = 1.
+    c[2, 0, 1], c[2, 1, 0] = .4+.2j, .4-.2j
+    np.save(basis, c)
+
+    def form(t):
+        m = np.einsum('aij,ijkl,bkl->ab', c, t, c).real
+        return (m+m.T)*.5
+
+    source = w4.run(small, [3]*3, xp=np)
+    value = form(source['W'])
+    for extend, reference in ((False, fixed), (True, high)):
+        data = sub.run(small, [3]*3, None, helper, basis, all_products=True, extend_density=extend,
+                       iterations=6, gcr=3, goal_meV=1.e-6, field_batch=4, batch=3,
+                       tail_edge_ry=2.3, stream_orbitals=extend, xp=xp)
+        target = w4.run(reference, [3]*3, xp=np)
+        actual = form(target['W'])
+        np.testing.assert_allclose(data['bare_eV'], form(source['V']), rtol=0., atol=1.e-11)
+        np.testing.assert_allclose(data['target_bare_eV'], form(target['V']), rtol=0., atol=1.e-11)
+        np.testing.assert_allclose(data['added_bare_eV'], form(target['V']-source['V']), rtol=0., atol=1.e-11)
+        assert data['complete'] and data['target_Ry'] is None and data['product_support']['transforms'] == 6
+        verify(data['source'], value)
+        for item in (data, data['band_tail']):
+            verify(item['target'], actual)
+            verify(item['change'], actual-value)
+        print('Matrix extend charge', extend, 'half-width (meV)', data['change']['half_width_meV'], flush=True)
+    part = sub.run(small, [3]*3, None, helper, basis, all_products=True, extend_density=True, q=3,
+                   iterations=0, field_batch=2, xp=xp)
+    assert not part['complete'] and len(part['blocks']) == 1 and part['blocks'][0]['q'] == 3
+
+
 def check(base, program, helper, launcher, xp):
     low, high = base/'input', base/'padded'
     fixture(low, wave_cutoff=2.73)
@@ -137,6 +173,7 @@ def check(base, program, helper, launcher, xp):
         left, right = data['change_eV']
         print('Extend charge', extra, 'dense change', target-old, 'estimate', left, right, flush=True)
         assert left-2.e-11 <= target-old <= right+2.e-11
+    matrix_test(base, a, b, c, helper, xp)
     for cutoff, options in [(1.8, dict(extend_density=True)), (1.8, dict(all_products=True)),
                             (None, dict(all_products=True, sweep=[2.5]))]:
         try:

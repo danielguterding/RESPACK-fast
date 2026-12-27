@@ -39,11 +39,11 @@ def coefficients(path, count):
     return c
 
 
-def products(model, shape, matrices, stream, scratch, xp):
+def products(model, shape, matrices, stream, scratch, xp, layout=None):
     """Transform every active orbital once and retain only the needed reciprocal samples."""
     use = np.flatnonzero(np.any(matrices != 0., axis=(0, 2)))
     chosen = ','.join(map(str, use+1))
-    order, scale = w4.layout(model.stars, model.mesh, shape)
+    order, scale = w4.layout(model.stars, model.mesh, shape) if layout is None else layout
     idx = xp.asarray(order)
     rho = np.empty((len(matrices), len(order)), dtype=np.complex128)
     charges = np.empty(len(matrices))
@@ -74,13 +74,15 @@ def symmetric(matrix):
     return (a+a.T)*.5
 
 
-def fields(op, rho, charges):
+def fields(op, rho, charges, *, offset=None, original=None):
     """One block of columns per star member, plus a separate Gamma head."""
-    model = op.model
-    star = replace(model.stars[op.iq], keep=op.keep)
+    model = op.model if original is None else original
+    keep = op.keep if original is None else np.arange(len(original.stars[op.iq].g))
+    star = replace(model.stars[op.iq], keep=keep)
     pref = w4.EV*4*np.pi/(model.volume*len(model.zone))
     count = len(star.blocks)
-    offset = sum(len(t.members)*len(t.g) for t in model.stars[:op.iq])
+    if offset is None:
+        offset = sum(len(t.members)*len(t.g) for t in model.stars[:op.iq])
     bare = np.zeros((len(charges),)*2, dtype=np.complex128)
     blocks = []
     for m in star.members:
@@ -91,11 +93,14 @@ def fields(op, rho, charges):
     bare = pref*symmetric(bare)
     if op.gamma and np.any(charges):
         head = w4.EV*(2/np.pi)*(6*np.pi**2/(model.volume*len(model.zone)))**(1/3)
-        v = np.zeros((len(op.keep), len(charges)), dtype=np.complex128)
+        v = np.zeros((len(keep), len(charges)), dtype=np.complex128)
         v[op.zero] = charges*sqrt(head/count)
         blocks.append(v)
         bare += head*np.outer(charges, charges)
-    return bare, np.hstack(blocks)
+    x = np.hstack(blocks)
+    if original is not None:
+        x = np.pad(x, ((0, len(op.keep)-len(keep)), (0, 0)))
+    return bare, x
 
 
 def contract(x, y, d, xp):
@@ -218,10 +223,19 @@ def interval(c, e):
 
 def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.01, source_tolerance=1.e-5,
         batch=16, field_batch=1, final_batch=0, scratch=None, velocity=None, stream_orbitals=False,
-        dielectric_columns=0, gcr=3, xp=np, tail_edge_ry=None, tail_audit=None, tail_qe=None, tail_steps=0):
+        dielectric_columns=0, gcr=3, xp=np, tail_edge_ry=None, tail_audit=None, tail_qe=None, tail_steps=0,
+        all_products=False, extend_density=False):
     tic = time.perf_counter()
     model = Model(root, mesh, velocity)
-    require(model.source_cutoff <= cutoff <= model.maximum and type(iterations) is int and iterations >= 0
+    support = None
+    if all_products:
+        from product_support import Support
+        require(cutoff is None, 'Choose a cutoff or all products')
+        support = Support(model)
+    else:
+        require(not extend_density and cutoff is not None and model.source_cutoff <= cutoff <= model.maximum,
+                'Invalid cutoff or density extension without --all-products')
+    require(type(iterations) is int and iterations >= 0
             and 0 <= goal_meV < np.inf and 0 <= source_tolerance < np.inf
             and type(batch) is int and batch > 0 and type(field_batch) is int and field_batch > 0
             and type(final_batch) is int and final_batch >= 0 and type(gcr) is int and gcr >= 0
@@ -239,17 +253,36 @@ def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.0
     else:
         require(tail_qe is None and not tail_steps, 'Use tail options with --tail-edge-ry or --tail-audit')
     target = goal_meV*.001/sum(len(model.stars[i].blocks) for i in ids)
-    shape, _ = w4.fft_layout(model.stars, model.mesh)
-    grid = tuple(int(a//b) for a, b in zip(shape, model.mesh))
-    rho, charges, overlap = products(model, shape, c, stream_orbitals, scratch, xp)
+    layout, offsets = None, {}
+    if support is None:
+        shape, _ = w4.fft_layout(model.stars, model.mesh)
+        grid = tuple(int(a//b) for a, b in zip(shape, model.mesh))
+    else:
+        shape, grid = support.shape, support.grid
+        if extend_density:
+            layout, offsets = support.layout(model, ids)
+    rho, charges, overlap = products(model, shape, c, stream_orbitals, scratch, xp, layout)
+    del layout
     clear(xp)
-    bare, old, center, err, other, rad = np.zeros((6, d, d))
+    bare, added, old, center, err, other, rad = np.zeros((7, d, d))
     blocks = []
     for iq in ids:
         star = model.stars[iq]
-        op = Response(model, iq, cutoff, grid, batch, command, scratch, xp,
+        view = model if support is None else support.extend(model, iq)
+        op = Response(view, iq, cutoff if support is None else np.inf, grid, batch, command, scratch, xp,
                       field_batch=field_batch, final_batch=final_batch)
-        part, x = fields(op, rho, charges)
+        part, x = fields(op, rho, charges, offset=offsets.get(iq),
+                         original=model if support is not None and not extend_density else None)
+        meta = {}
+        if support is not None:
+            n = len(star.g)
+            require(np.array_equal(op.keep, np.arange(len(view.stars[iq].g))), 'Incomplete product response')
+            high = x[n:]
+            delta = len(star.blocks)*contract(high, high, d, np) if len(high) else np.zeros_like(added)
+            meta = dict(wave_order=n, added_bare_eV=delta.tolist())
+            part -= delta
+            added += delta
+            del high
         bare += part
         rows = []
         for axis in range(len(star.blocks)):
@@ -264,24 +297,30 @@ def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.0
                   flush=True)
             clear(xp)
         blocks.append(dict(q=iq+1, members=len(star.members), source_order=len(op.low), order=len(op.keep),
-                           bare_eV=part.tolist(), directions=rows))
-        del op, x
+                           bare_eV=part.tolist(), directions=rows, **meta))
+        del op, x, view
     require(digest(basis) == basis_hash and model.verify() == model.fingerprints
             and digest(command) == identity, 'Inputs changed during subspace probe')
-    change = interval(other-center, rad+err)
-    extra = {} if tail is None else dict(band_tail=tail.summary(blocks, bare, center, err, interval))
+    change = interval(added+other-center, rad+err)
+    extra = {}
+    if tail is not None:
+        extra['band_tail'] = tail.summary(blocks, bare+added, bare+center, err, interval)
+    if support is not None:
+        extra.update(product_support=support.report(), extend_density=extend_density,
+                     product_support_sha256=digest(Path(__file__).with_name('product_support.py')),
+                     added_bare_eV=added.tolist(), target_bare_eV=(bare+added).tolist())
     return dict(**extra, scope='Numerical Loewner bounds on real mixtures of Hermitian Wannier densities',
                 complete=q is None, mesh=model.mesh.tolist(), grid=list(grid), backend=xp.__name__,
                 source_sha256=model.fingerprints, weights_sha256=identity, basis_sha256=basis_hash,
                 code_sha256={s: digest(Path(__file__).with_name(s+'.py')) for s in
                              ('probe_subspace', 'probe_eps_gpu', 'static_response', 'calc_w4_gpu')},
                 dimension=d, charges=charges.tolist(), external_overlap_error=overlap,
-                bands=model.n, occupied=model.occ, source_Ry=model.source_cutoff, target_Ry=float(cutoff),
+                bands=model.n, occupied=model.occ, source_Ry=model.source_cutoff, target_Ry=float(cutoff) if support is None else None,
                 batch=batch, field_batch=field_batch, final_batch=final_batch, gcr_restart=gcr,
                 dielectric_columns=dielectric_columns, streamed_orbitals=stream_orbitals,
                 max_updates=iterations, goal_meV=goal_meV, goal_reached=bool(change['half_width_meV'] <= goal_meV),
                 blocks=blocks, bare_eV=bare.tolist(), saved_eV=(bare+old).tolist(),
-                source=interval(bare+center, err), target=interval(bare+other, rad), change=change,
+                source=interval(bare+center, err), target=interval(bare+added+other, rad), change=change,
                 seconds=time.perf_counter()-tic)
 
 
@@ -291,7 +330,11 @@ def main():
     parser.add_argument('basis', type=Path, help='Hermitian coefficients in full Wannier order (d,n,n), .npy')
     parser.add_argument('output', type=Path)
     parser.add_argument('--mesh', nargs=3, type=int, required=True)
-    parser.add_argument('--cutoff', required=True, type=float, help='Larger dielectric cutoff in Ry')
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument('--cutoff', type=float, help='Larger dielectric cutoff in Ry')
+    target.add_argument('--all-products', action='store_true', help='Include all transition product components')
+    parser.add_argument('--extend-density', action='store_true',
+                        help='Also include all external charge components at the all-product endpoint')
     parser.add_argument('--q', type=int, help='One irreducible point, numbered from one')
     parser.add_argument('--iterations', type=int, default=3)
     parser.add_argument('--gcr', type=int, default=3, help='Restart interval, zero for unit updates')

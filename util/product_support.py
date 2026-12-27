@@ -167,26 +167,46 @@ class Support:
                                 norm2=np.concatenate((star.norm2, energy)))
         return out
 
+    def samples(self, star, iq, member, original):
+        """Map representative rows to a member. Suppress unsupported wrapped samples."""
+        scaled = star.g*self.unit+self.offset[iq]
+        h = member.reversal*(scaled@member.rotation.T)
+        valid = np.all(abs(h) <= 2*self.maximum, axis=1)
+        if self.metric is not None:
+            valid[valid] = squared(h[valid], self.metric) <= 4*self.radius
+        require(valid[:original].all() and not np.any(h % self.factor), 'Invalid product member map')
+        return valid, indices(-(h[valid]//self.factor), self.shape)
+
+    def layout(self, model, ids):
+        """Sampling plan for extended external densities on just the selected stars."""
+        index, scale, start = [], [], {}
+        pos = 0
+        for iq in ids:
+            start[iq] = pos
+            star = self.extend(model, iq).stars[iq]
+            orig = len(model.stars[iq].g)
+            inv = np.divide(1., np.sqrt(star.norm2), out=np.zeros_like(star.norm2), where=star.norm2 != 0.)
+            for m in star.members:
+                valid, idx = self.samples(star, iq, m, orig)
+                order = np.zeros(len(valid), dtype=np.int64)
+                order[valid] = idx
+                index.append(order)
+                scale.append(inv*valid)
+                pos += len(valid)
+        return (np.concatenate(index), np.concatenate(scale)), start
+
     def fields(self, op, rho, charge, original, extend_density):
         """At each member, zero any sample outside the exact physical product box."""
         model = op.model
         star = model.stars[op.iq]
         pref = EV*4*np.pi/(model.volume*len(model.zone))
         require(np.array_equal(op.keep, np.arange(len(star.g))), 'Incomplete product response')
-        scaled = star.g*self.unit+self.offset[op.iq]
         bare = added = 0.
         columns, factors = [], []
         for m in star.members:
-            h = m.reversal*(scaled@m.rotation.T)
-            # Products outside the support vanish exactly. A wrapped
-            # read there could incorrectly sample a wave inside it.
-            valid = np.all(abs(h) <= 2*self.maximum, axis=1)
-            if self.metric is not None:
-                valid[valid] = squared(h[valid], self.metric) <= 4*self.radius
-            require(valid[:original].all() and not np.any(h % self.factor),
-                    'Invalid product member map')
-            f = np.zeros(len(h), dtype=np.complex128)
-            f[valid] = rho[indices(-(h[valid]//self.factor), self.shape)]*op.invg[valid]
+            valid, idx = self.samples(star, op.iq, m, original)
+            f = np.zeros(len(star.g), dtype=np.complex128)
+            f[valid] = rho[idx]*op.invg[valid]
             bare += pref*float(np.vdot(f[:original], f[:original]).real)
             added += pref*float(np.vdot(f[original:], f[original:]).real)
             if not extend_density:

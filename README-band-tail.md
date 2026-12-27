@@ -289,7 +289,9 @@ amplitude even as the denominators change from band to band.
 
 The [subspace probe](README-probe-eps.md#several-densities-and-all-their-cross-terms)
 accepts the same `--tail-edge-ry` or `--tail-audit` options,
-including `--tail-qe` and `--tail-steps`. For example,
+including `--tail-qe` and `--tail-steps`. It also accepts
+[`--all-products` with optional `--extend-density`](README-probe-eps.md#several-densities-and-all-their-cross-terms).
+For example,
 
 ```bash
 probe_subspace.py scan/b800 basis.npy matrix.json --mesh 3 3 3 \

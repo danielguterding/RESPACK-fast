@@ -82,8 +82,8 @@ The added bare term is already accounted for in the screened result.
 The program reports `target_Ry=null` and stores the integer support
 test in `product_support`. Per star, `source_order` is the small
 inverse size, `wave_order` is the input wave count and `order` is
-the enlarged response size. These modes are available for the
-single-density probe. They cannot be combined with `--sweep` or a
+the enlarged response size. These modes work with the single-density
+and subspace probes. They cannot be combined with `--sweep` or a
 specified `--cutoff`. Use `--q` for a single-star memory test.
 The dielectric action still uses the original final-band coefficient
 table. The FFTs, potentials and iteration work vectors grow with the
@@ -176,6 +176,41 @@ python3 util/probe_subspace.py scan/b800 basis.npy matrix.json \
   --mesh 3 3 3 --cutoff 16 --iterations 6 --gcr 3 \
   --field-batch 4 --dielectric-columns 1024 --goal-mev 0.01
 ```
+
+Both `--all-products` modes also work with the matrix probe.
+For example, to include every external product in the target,
+all additional dielectric rows and a joint bound on the empty
+bands, supply an independently justified edge in Ry or use the
+[QE point checks](README-band-tail.md).
+
+```bash
+python3 util/probe_subspace.py scan/b800 basis.npy full-matrix.json \
+  --mesh 3 3 3 --all-products --extend-density --tail-edge-ry 2.5 \
+  --iterations 3 --gcr 3 --field-batch 3 --batch 4 --stream-orbitals
+```
+
+The matrix report contains the original `bare_eV`, the actual
+`added_bare_eV` included at the target, and their sum `target_bare_eV`.
+With fixed external support the added matrix is zero. With
+`--extend-density` it is the Gram matrix of the appended rows of the
+Coulomb-normalized external columns, summed over the optical directions
+and star members. It enters both `change` and `band_tail.change` exactly
+once. The spherical head is already in the original support. Unsupported
+rotated rows are masked before sampling even if a periodic index would
+fall on a nonzero Fourier coefficient.
+
+With `--extend-density` the host stores one complex double per
+requested star row, star member and input density. Use `--q` to
+process just one complete star at a time. Device memory for the
+trial columns and GCR history also grows with the size of the
+density basis and number of star members. A single column with
+850000 complex entries takes about 13 MiB. The full calculation
+may need many such columns simultaneously.
+
+`local-tools/test_product_support.py` compares each matrix interval
+against independent dense RESPACK runs with padded wave functions.
+It checks both external supports, the added bare matrix and a
+three-dimensional density basis containing a complex orbital product.
 
 Each input is Hermitian and has the [single-density
 convention](#general-orbital-products). Only the symmetrized real
