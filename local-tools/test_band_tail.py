@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Joint dielectric cutoff and empty-band checks against dense RESPACK scans."""
 import argparse
+import json
 import os
 from pathlib import Path
 import shlex
@@ -349,6 +350,28 @@ def silicon(root, args, xp):
         for value in ref:
             verify(full['band_tail']['target'], value*np.outer(c, c))
         print('SILICON_MATRIX', n, full['band_tail']['target']['unit_mixture_range_eV'])
+    # Reuse the 14-band inverse without a scan manifest. Specify the
+    # 20-band operator and regenerate both actions on the final states.
+    trial = root/'trial'
+    trial.mkdir()
+    for name in ('dir-wfn', 'dir-wan', 'dir-eps'):
+        (trial/name).symlink_to(path/name)
+    params = root/'spec.json'
+    target = probe.Model(here, [3]*3)
+    params.write_text(json.dumps(dict(bands=20, fermi_Ha=target.mu, max_excitation_Ha=target.excitation,
+                                      integration='standard', velocity='external')))
+    fresh = probe.run(trial, [3]*3, 2.71, args.weights, operator_spec=params,
+                      velocity=root/'velocity-20/velocity.bin', tail_audit=parts, tail_qe=root,
+                      iterations=6, gcr=3, goal_meV=1.e-7, source_tolerance=.5, tail_steps=8,
+                      batch=3, field_batch=2, final_batch=7, xp=xp)
+    lo, hi = fresh['interval_eV']
+    assert fresh['goal_reached'] and lo-1.e-10 <= values[1] <= hi+1.e-10
+    assert abs(values[0]-fresh['source_eV']) < 1.e-11 and fresh['source_interval_eV'] == [lo, hi]
+    lo, hi = fresh['band_tail']['interval_eV']
+    assert lo <= ref[-1] <= hi and lo <= values[1] <= hi
+    assert fresh['band_tail']['points'] == t['points']
+    assert all(v['shared_refinement'] for b in fresh['blocks'] for v in b['directions'])
+    print('SILICON_TRIAL', values[0], *fresh['interval_eV'], values[1], lo, hi, ref[-1], flush=True)
     rejected(lambda: probe.run(path, [3]*3, 2.71, args.weights, tail_edge_ry=1., xp=xp), 'tail-qe')
     rejected(lambda: probe.run(path, [3]*3, 2.71, args.weights, tail_audit=parts[:-1], tail_qe=root,
                                xp=xp), 'every representative')

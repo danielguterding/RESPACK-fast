@@ -1,8 +1,10 @@
 # How much more screening can additional bands produce?
 
 Add a band-tail test to a [matrix-free dielectric probe](README-probe-eps.md).
-Start from a completed `scan_bands.py` checkpoint. Retain its wave functions,
-Fermi level, exclusion rule and integration settings. The test allows a
+Start from a completed `scan_bands.py` checkpoint or supply an
+[explicit operator and a trial inverse](README-probe-eps.md#using-an-existing-inverse-for-a-different-operator).
+Retain the specified wave functions, Fermi level, exclusion rule and
+integration settings. The test allows a
 larger response sphere **and** any number of further orthonormal empty
 states in the same one-particle basis. With checked QE states, [one shifted inverse moment](#using-one-shifted-inverse-moment)
 can further tighten the estimate. The test works for a single charge,
@@ -390,6 +392,11 @@ forms. Their validity requires neither a matrix inverse nor a
 condition number bound on $P$ or $Q$.
 
 ## Verification
+
+The silicon test also uses the 14-band inverse for a separate, explicitly
+specified 20-band operator. The original scan manifest is absent. The
+fresh 20-band residual interval is compared with the direct sum and the
+tail interval is checked against the explicit 169-band calculation.
 
 Run the following command with the CPU build or add `--cupy` to
 test device projections. The optional silicon case needs an

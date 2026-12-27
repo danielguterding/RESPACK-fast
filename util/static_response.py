@@ -63,10 +63,31 @@ def translated(zone, mesh, point):
     return np.array([ids[tuple(x)] for x in final]), (raw-final)//mesh
 
 
-class Model:
-    """Inputs verified against the actual prefix used for the small-sphere scan."""
+def operator_settings(path, velocity):
+    """Read an explicit target operator. A saved inverse supplies trials only."""
+    def unique(pairs):
+        spec = dict(pairs)
+        require(len(spec) == len(pairs), 'Repeated operator field')
+        return spec
 
-    def __init__(self, path, mesh, velocity=None):
+    data = path.read_bytes()
+    spec = json.loads(data, object_pairs_hook=unique)
+    require(type(spec) is dict and set(spec) == {'bands', 'fermi_Ha', 'max_excitation_Ha',
+                                                'integration', 'velocity'}, 'Invalid operator fields')
+    require(type(spec['bands']) is int and 1 < spec['bands'] < 2**31
+            and all(type(spec[k]) in (int, float) and abs(spec[k]) < np.inf
+                    for k in ('fermi_Ha', 'max_excitation_Ha'))
+            and spec['max_excitation_Ha'] > 0 and spec['integration'] in ('standard', 'series', 'moments'),
+            'Invalid operator parameters')
+    require(spec['velocity'] == ('external' if velocity is not None else 'kinetic'),
+            'Choose --velocity exactly for external velocity')
+    return spec, hashlib.sha256(data).hexdigest()
+
+
+class Model:
+    """Reconstruct a static scan or evaluate a specified operator with saved trials."""
+
+    def __init__(self, path, mesh, velocity=None, *, operator_spec=None):
         self.path = path
         self.mesh = mesh = np.asarray(mesh)
         require(mesh.shape == (3,) and mesh.min() > 0 and np.issubdtype(mesh.dtype, np.integer)
@@ -80,36 +101,52 @@ class Model:
         a, b, c = np.loadtxt(wave/'dat.lattice')
         cross = np.array([np.cross(b, c), np.cross(c, a), np.cross(a, b)])
         self.rec = cross*(2*np.pi)/np.dot(a, cross[0])
-        self.manifest = manifest = json.loads((path/'band-sum.json').read_text())
-        self.occ, self.n = manifest['occupied'], manifest['end']
-        window = manifest['excitation_window']
-        self.skip = self.n-window['final_bands']
-        self.excitation = float(window['cutoff_Ha'])
-        self.mu = manifest['fermi']['hartree']
         self.parameters = numbers(path/'dir-eps/dat.ttrhdrn')
         self.source_cutoff, = numbers(path/'dir-eps/dat.chi_cutoff')
         self.maximum = numbers(wave/'dat.bandcalc')[0]
-        rule = [manifest['signature']['settings'].get('RESPACK_STATIC_'+s, '').rstrip()
-                for s in ('SERIES', 'MOMENTS')]
-        require(all(v in ('', '0', '1') for v in rule) and (rule[1] != '1' or rule[0] == '1'),
-                'Invalid static integration rule')
-        self.series, self.moments = (v == '1' for v in rule)
+        self.sizes = numbers(wave/'dat.nkm', np.int64)
+        require(len(self.sizes) == len(self.stars) and self.sizes.min() > 0, 'Invalid plane-wave counts')
+        raw = numbers(wave/'dat.eigenvalue')
+        self.available = int(raw[0])
+        require(raw[0] == self.available and self.available > 0, 'Invalid spectrum size')
+        energy = raw[1:].reshape(len(self.stars), self.available)
+        self.spec_path = Path(operator_spec) if operator_spec is not None else None
+        self.manifest = self.spec = None
+        if self.spec_path is None:
+            self.manifest = manifest = json.loads((path/'band-sum.json').read_text())
+            self.occ, self.n = manifest['occupied'], manifest['end']
+            window = manifest['excitation_window']
+            self.skip = self.n-window['final_bands']
+            self.excitation = float(window['cutoff_Ha'])
+            self.mu = manifest['fermi']['hartree']
+            rule = [manifest['signature']['settings'].get('RESPACK_STATIC_'+s, '').rstrip()
+                    for s in ('SERIES', 'MOMENTS')]
+            require(all(v in ('', '0', '1') for v in rule) and (rule[1] != '1' or rule[0] == '1'),
+                    'Invalid static integration rule')
+            self.series, self.moments = (v == '1' for v in rule)
+            table = manifest.get('velocity_file')
+            require(not velocity or table, 'No external velocity in the source calculation')
+            self.velocity = Path(velocity or table) if table else None
+        else:
+            self.spec, self.spec_hash = operator_settings(self.spec_path, velocity)
+            self.n = self.spec['bands']
+            self.mu = float(self.spec['fermi_Ha'])
+            self.excitation = float(self.spec['max_excitation_Ha'])
+            self.series = self.spec['integration'] != 'standard'
+            self.moments = self.spec['integration'] == 'moments'
+            self.velocity = Path(velocity) if velocity is not None else None
+            self.skip = int(np.sum(energy[:, :self.n].max(axis=0) < self.mu))
+            self.occ = int(np.sum(energy[:, :self.n].min(axis=0) <= self.mu))
         require(all(type(i) is int for i in [self.skip, self.occ, self.n]) and
                 0 <= self.skip <= self.occ < self.n and self.occ > 0 and self.excitation > 0
                 and self.parameters.shape == (3,) and self.parameters.min() > 0
                 and np.isfinite([self.mu, self.excitation]).all(), 'Invalid integration parameters')
-        self.sizes = numbers(wave/'dat.nkm', np.int64)
-        raw = numbers(wave/'dat.eigenvalue')
-        self.available = int(raw[0])
-        require(raw[0] == self.available and self.n <= self.available, 'Not enough bands')
-        self.energy = raw[1:].reshape(len(self.stars), self.available)[:, :self.n]
+        require(self.n <= self.available, 'Not enough bands')
+        self.energy = energy[:, :self.n]
         require(np.all(self.energy[:, :self.skip] < self.mu) and np.all(self.energy[:, self.occ:] > self.mu)
                 and np.all(self.energy[:, self.skip:self.occ].min(axis=0) <= self.mu)
                 and np.all(self.energy[:, self.skip:self.occ].max(axis=0) >= self.mu),
-                'Band classes differ from the checkpoint')
-        table = manifest.get('velocity_file')
-        require(not velocity or table, 'No external velocity in the source calculation')
-        self.velocity = Path(velocity or table) if table else None
+                'Band classes differ from the expected prefix')
         self.fingerprints = self.verify()
         self.states = list(wave_rows(wave, self.sizes, self.available, self.n))
         if self.velocity:
@@ -119,12 +156,35 @@ class Model:
         require(size == tail == 4 and self.nw > 0, 'Invalid Wannier header')
         self.prob = probabilities(path/'dir-wan', len(self.ids), self.n, self.nw)
 
+    def operator_report(self):
+        if self.spec is None:
+            return {}
+        center = .5*(self.energy.min(axis=0)+self.energy.max(axis=0))
+        pairs, empty = 0, 0
+        for start in range(self.skip, self.n, 256):
+            diff = abs(center[start:start+256, None]-center[None, :self.occ])
+            excluded = diff >= self.excitation
+            pairs += int(excluded.sum())
+            empty += int(excluded.all(axis=1).sum())
+        return dict(trial_operator=dict(specification=self.spec, first_final_band=self.skip+1,
+                                        tetrahedron=self.parameters.tolist(), excluded_pairs=pairs,
+                                        excluded_final_bands=empty, saved_inverse='trial only'))
+
     def verify(self):
         path = self.path
-        sig = self.manifest['signature']
         files = ['dir-wfn/dat.'+s for s in ('lattice', 'symmetry', 'nkm', 'kg', 'sample-k', 'bandcalc')]
         files += ['dir-wan/dat.umat', 'dir-wan/dat.ns-nb']
         inputs = {k:digest(path/k) for k in files}
+        data = ('dir-wan/dat.wan', 'dir-eps/dat.ttrhdrn', 'dir-eps/dat.wgrid', 'dir-eps/dat.chi_cutoff')
+        if self.spec is not None:
+            require(digest(self.spec_path) == self.spec_hash, 'Changed operator specification')
+            inputs.update({k:digest(path/k) for k in (*data, 'dir-wfn/dat.eigenvalue')})
+            inputs['operator_spec'] = self.spec_hash
+            inputs['wave_prefix'] = wave_hash(path/'dir-wfn/dat.wfn', self.sizes, self.available, self.n)
+            if self.velocity is not None:
+                inputs['velocity_prefix'] = velocity_hash(self.velocity, len(self.stars), self.n)
+            return inputs
+        sig = self.manifest['signature']
         require(sig['files'] == inputs and digest(path/'input.in') == sig['input']
                 and self.manifest['fermi'] == threshold(path), 'Changed checkpoint inputs')
         raw = numbers(path/'dir-wfn/dat.eigenvalue')
@@ -137,9 +197,7 @@ class Model:
         v = sig['settings'].get('velocity_prefix_sha256')
         require((velocity_hash(self.velocity, len(self.stars), self.n) if self.velocity else None) == v,
                 'Changed velocity prefix')
-        files = ('dir-wan/dat.wan', 'dir-eps/dat.ttrhdrn', 'dir-eps/dat.wgrid',
-                 'dir-eps/dat.chi_cutoff', 'band-sum.json')
-        return {k:digest(path/k) for k in files}
+        return {k:digest(path/k) for k in (*data, 'band-sum.json')}
 
     def read_rotations(self):
         nt = len(self.ids)

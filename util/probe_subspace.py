@@ -200,17 +200,26 @@ def compare(op, axis, x, d, steps, gcr, check, columns, goal, xp, tail=None):
     require(error <= check, f'Small-sphere reconstruction error {error:.6g} exceeds {check:.6g}')
     del rhs
     base = contract(x[low], yz[low, :t]-x[low], d, xp)
-    small = refine(x[low], yz[low], d, (ayaz[low], floor), restricted,
-                   lambda p: update(p, compact), steps if gcr else 0, gcr, .5*goal, xp)
     def measure_tail(v, av, a):
         return tail.evaluate(op, axis, x, v, av, a, d)
 
+    shared = op.model.spec is not None and np.array_equal(op.low, np.arange(len(x)))
+    if shared:
+        remaining = .5*goal
+    else:
+        small = refine(x[low], yz[low], d, (ayaz[low], floor), restricted,
+                       lambda p: update(p, compact), steps if gcr else 0, gcr, .5*goal, xp)
+        remaining = max(0., goal-small['half_width_eV'])
     large = refine(x, yz, d, (ayaz, floor), lambda p: op.apply(p, axis), update,
-                   steps, gcr, max(0., goal-small['half_width_eV']), xp,
-                   observe=measure_tail if tail is not None else None)
+                   steps, gcr, remaining, xp, observe=measure_tail if tail is not None else None)
     require(signature == digest(src.blocks[0]), 'Small inverse changed during iteration')
-    passes = sum(len(v['trace'])+len(v['gcr_raw_columns']) for v in (small, large))-1
-    return dict(direction=axis+1, initial_relative_residual=error, inverse_sha256=signature,
+    if shared:
+        small = {k:v for k, v in large.items() if k != 'band_tail'}
+        passes = len(large['trace'])+len(large['gcr_raw_columns'])
+    else:
+        passes = sum(len(v['trace'])+len(v['gcr_raw_columns']) for v in (small, large))-1
+    extra = {'shared_refinement': True} if shared else {}
+    return dict(**extra, direction=axis+1, initial_relative_residual=error, inverse_sha256=signature,
                 saved_correction_eV=base.tolist(), source=small, target=large, operator_passes=passes)
 
 
@@ -224,9 +233,9 @@ def interval(c, e):
 def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.01, source_tolerance=1.e-5,
         batch=16, field_batch=1, final_batch=0, scratch=None, velocity=None, stream_orbitals=False,
         dielectric_columns=0, gcr=3, xp=np, tail_edge_ry=None, tail_audit=None, tail_qe=None, tail_steps=0,
-        all_products=False, extend_density=False):
+        all_products=False, extend_density=False, operator_spec=None):
     tic = time.perf_counter()
-    model = Model(root, mesh, velocity)
+    model = Model(root, mesh, velocity, operator_spec=operator_spec)
     support = None
     if all_products:
         from product_support import Support
@@ -309,7 +318,7 @@ def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.0
         extra.update(product_support=support.report(), extend_density=extend_density,
                      product_support_sha256=digest(Path(__file__).with_name('product_support.py')),
                      added_bare_eV=added.tolist(), target_bare_eV=(bare+added).tolist())
-    return dict(**extra, scope='Numerical Loewner bounds on real mixtures of Hermitian Wannier densities',
+    return dict(**model.operator_report(), **extra, scope='Numerical Loewner bounds on real mixtures of Hermitian Wannier densities',
                 complete=q is None, mesh=model.mesh.tolist(), grid=list(grid), backend=xp.__name__,
                 source_sha256=model.fingerprints, weights_sha256=identity, basis_sha256=basis_hash,
                 code_sha256={s: digest(Path(__file__).with_name(s+'.py')) for s in
@@ -329,6 +338,8 @@ def main():
     parser.add_argument('source', type=Path)
     parser.add_argument('basis', type=Path, help='Hermitian coefficients in full Wannier order (d,n,n), .npy')
     parser.add_argument('output', type=Path)
+    parser.add_argument('--operator-spec', type=Path,
+                        help='Specify the target operator in JSON and use dir-eps for trial inverses')
     parser.add_argument('--mesh', nargs=3, type=int, required=True)
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument('--cutoff', type=float, help='Larger dielectric cutoff in Ry')

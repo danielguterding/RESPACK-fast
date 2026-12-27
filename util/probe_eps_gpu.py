@@ -348,15 +348,25 @@ def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0, cuts=Non
     # At step zero the trials vanish outside the original sphere.
     # Restriction recovers the small-sphere operator on these columns.
     label = f'q={op.iq+1} direction={axis+1}'
-    small = refine(x[low], yz[low], restricted, lambda p: update(p, compact), (ayaz[low], floor),
-                   factors, steps if gcr else 0, .5*goal, gcr, xp, label+' source' if gcr else '')
     def measure(v, av, a):
         extra['band_tail'] = tail.evaluate(op, axis, x, v, av, a, factors)
 
+    shared = op.model.spec is not None and np.array_equal(op.low, np.arange(len(x)))
+    if shared:
+        # Same source and target operator. One refinement supplies both intervals.
+        remaining = .5*goal
+    else:
+        small = refine(x[low], yz[low], restricted, lambda p: update(p, compact), (ayaz[low], floor),
+                       factors, steps if gcr else 0, .5*goal, gcr, xp, label+' source' if gcr else '')
+        remaining = max(0., goal-small['best_half_width_eV'])
     large = refine(x, yz, lambda p: op.apply(p, axis), update, (ayaz, floor), factors, steps,
-                   max(0., goal-small['best_half_width_eV']), gcr, xp, label+' target',
-                   observe=measure if tail is not None else None)
-    passes = sum(len(d['trace'])+len(d['gcr_raw_columns']) for d in (small, large))-1
+                   remaining, gcr, xp, label+' target', observe=measure if tail is not None else None)
+    if shared:
+        small = large
+        passes = len(large['trace'])+len(large['gcr_raw_columns'])
+        extra['shared_refinement'] = True
+    else:
+        passes = sum(len(d['trace'])+len(d['gcr_raw_columns']) for d in (small, large))-1
     require(source_hash == digest(src.blocks[0]), 'Small inverse changed during iteration')
     return dict(direction=axis+1, inverse_sha256=source_hash, initial_relative_residual=error,
                 scale_eV=factors.tolist(), operator_passes=passes, **extra, **large,
@@ -370,11 +380,11 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
         density_matrix=None, stream_orbitals=False,
         goal_meV=.01, source_tolerance=1.e-5, batch=16, field_batch=1, final_batch=0, scratch=None, velocity=None,
         dielectric_columns=0, gcr=0, sweep=None, all_products=False, extend_density=False, xp=np,
-        tail_edge_ry=None, tail_audit=None, tail_qe=None, tail_steps=0):
+        tail_edge_ry=None, tail_audit=None, tail_qe=None, tail_steps=0, operator_spec=None):
     tic = time.perf_counter()
     require(density_matrix is None or (orbital is None and contrast is None),
             'Choose orbital labels or a density matrix')
-    model = Model(root, mesh, velocity)
+    model = Model(root, mesh, velocity, operator_spec=operator_spec)
     support = None
     if all_products:
         from product_support import Support
@@ -462,7 +472,7 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
                      additional_bare_eV=added, target_bare_eV=bare+(added if extend_density else 0.))
     if tail is not None:
         extra['band_tail'] = tail.report(blocks, bare+(added if extend_density else 0.), old_lo, old_hi)
-    return dict(**extra, scope='Numerical residual estimate for the larger static band-cRPA dielectric at fixed spectrum',
+    return dict(**model.operator_report(), **extra, scope='Numerical residual estimate for the larger static band-cRPA dielectric at fixed spectrum',
                 complete=q is None, mesh=model.mesh.tolist(), grid=list(grid), backend=xp.__name__,
                 source_sha256=model.fingerprints, weights_sha256=identity,
                 probe_sha256=digest(Path(__file__)), action_sha256=digest(Path(__file__).with_name('static_response.py')),
@@ -481,8 +491,10 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('source', type=Path, help='Completed scan_bands.py directory, e.g. scan/b800')
+    parser.add_argument('source', type=Path, help='Completed scan or trial directory with --operator-spec')
     parser.add_argument('output', type=Path, help='New JSON report')
+    parser.add_argument('--operator-spec', type=Path,
+                        help='Specify the target operator in JSON and use dir-eps for trial inverses')
     parser.add_argument('--mesh', nargs=3, type=int, required=True)
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument('--cutoff', type=float, help='Larger dielectric cutoff in Ry')
@@ -513,7 +525,7 @@ def main():
     parser.add_argument('--tail-steps', type=int, default=0,
                         help='Use N trial steps for a shifted QE inverse moment, requires --tail-audit')
     parser.add_argument('--tail-qe', type=Path, help='qe_nc_beta export for a tail audit or nonlocal velocity')
-    parser.add_argument('--velocity', type=Path, help='Relocated external table with the same prefix')
+    parser.add_argument('--velocity', type=Path, help='External velocity table for the specified or saved operator')
     parser.add_argument('--scratch', type=Path, help='Temporary weight and orbital storage')
     parser.add_argument('--numpy', action='store_true', help='Use the NumPy reference backend')
     args = parser.parse_args()
@@ -528,7 +540,7 @@ def main():
               density_matrix=args.density_matrix, stream_orbitals=args.stream_orbitals,
               q=args.q, iterations=args.iterations, goal_meV=args.goal_mev, source_tolerance=args.source_tolerance,
               batch=args.batch, field_batch=args.field_batch, final_batch=args.final_batch,
-              scratch=args.scratch, velocity=args.velocity,
+              scratch=args.scratch, velocity=args.velocity, operator_spec=args.operator_spec,
               dielectric_columns=args.dielectric_columns, gcr=args.gcr, sweep=args.sweep,
               all_products=args.all_products, extend_density=args.extend_density, xp=xp,
               tail_edge_ry=args.tail_edge_ry, tail_audit=args.tail_audit, tail_qe=args.tail_qe, tail_steps=args.tail_steps)
@@ -536,7 +548,7 @@ def main():
     with args.output.open('x') as out:
         out.write(text+'\n')
     label = 'All stars' if doc['complete'] else 'Partial star contribution'
-    print(label, 'saved source', doc['source_eV'], 'eV, residual interval', doc['interval_eV'], 'eV')
+    print(label, 'saved trial' if args.operator_spec else 'saved source', doc['source_eV'], 'eV, residual interval', doc['interval_eV'], 'eV')
     print('Change between cutoffs', doc['change_eV'], 'eV')
     if 'band_tail' in doc:
         data = doc['band_tail']

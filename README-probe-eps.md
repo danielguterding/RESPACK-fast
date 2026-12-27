@@ -27,6 +27,8 @@ if the executable is outside `PATH`. The helper is an ordinary Fortran
 process using the static tetrahedron implementation in `calc_chiqw`. It
 runs once per irreducible point. Avoid an MPI launcher around the probe.
 
+- For ordinary static files or a different trial operator, see
+  [using an existing inverse](#using-an-existing-inverse-for-a-different-operator).
 - The [empty-band tail](README-band-tail.md) adds an interval for further
   bands at the target cutoff with either an assumed or a checked QE edge.
 - [`--all-products`](#including-all-fourier-products) replaces `--cutoff`
@@ -51,6 +53,83 @@ runs once per irreducible point. Avoid an MPI launcher around the probe.
   summed over the selected stars. The program writes a new JSON file
   and exits with code 2 if this precision is missed. A small radius
   can accompany a large physical change.
+
+## Using an existing inverse for a different operator
+
+For a conventional static RESPACK calculation without a scan checkpoint,
+use `--operator-spec operator.json` with either the scalar or the subspace
+probe. This option also works when the saved inverse came from another
+band count, threshold, integration rule or velocity. It explicitly ignores
+any `band-sum.json`. The saved inverse enters the initial trial and the
+updates only. A fresh action defines **both** the small and large
+dielectrics, including the adjoint, accretivity check and residuals.
+
+Prepare a directory containing three subdirectories. These can be
+symbolic links.
+
+- `dir-wfn` holds the target scalar states, energies, symmetry and
+  lattice. The retained bands are the first `bands` columns at each
+  point. The full file can be longer.
+- `dir-wan` holds `dat.wan` and the target band-cRPA exclusions
+  (`dat.umat` and `dat.ns-nb`). All windows must fit the retained bands.
+- `dir-eps` supplies the original sphere, the three integration
+  parameters in `dat.ttrhdrn` (broadening and the two tetrahedron
+  parameters), a single static frequency, and the trial inverse blocks.
+  Keep the same cell, mesh, point order and reciprocal basis for these
+  blocks. The program checks file sizes, directions and residuals.
+
+For example, the following file requests 800 bands, a chemical potential
+of 0.1 Hartree, and a midpoint excitation limit of 8 Hartree. These
+example values must be replaced with those of the target calculation.
+
+```json
+{
+  "bands": 800,
+  "fermi_Ha": 0.1,
+  "max_excitation_Ha": 8.0,
+  "integration": "standard",
+  "velocity": "external"
+}
+```
+
+All five fields are required. The energy fields use **Hartree** and the
+sphere uses **Ry**. The chemical potential is absolute and includes any
+shift. The operator rebuilds the occupied and partially filled band
+classes and checks that they occupy contiguous ranges. Use `standard`,
+`series` or `moments` for the three [static integration rules](README-static-series.md).
+Set `velocity` to `kinetic` to use only the plane-wave momentum or to
+`external` to require `--velocity` in the target Bloch gauge.
+
+```bash
+python3 util/probe_eps_gpu.py trial result.json --mesh 3 3 3 \
+  --operator-spec operator.json --velocity velocity.bin --orbital 1 \
+  --cutoff 12 --gcr 3 --iterations 6 --dielectric-columns 1024 \
+  --source-tolerance 0.5
+```
+
+The default initial residual limit remains `1e-5`. Raise it explicitly
+for deliberately different trials after checking the inputs. This
+changes only the rejection threshold for the initial guess. The reported
+interval still uses the measured residual. If both spheres coincide
+the explicit mode reuses a single refinement. The finite change then
+encloses zero and the [tail](README-band-tail.md) can still bound
+additional empty states.
+
+The report records `trial_operator`, the parsed settings and counts of
+transitions excluded by the midpoint window before cRPA factors.
+`source_sha256` covers the specification, target data, wave prefix and
+any velocity prefix. Each block has a separate inverse digest.
+The scalar `source_eV` and matrix `saved_eV` are contractions with the
+trial files. Use `source_interval_eV` or `source` for the small-sphere
+solution of the stated operator. A difference from the saved contraction
+alone gives no error bound on that earlier calculation.
+
+Run `python3 local-tools/test_operator_trial.py` from a CPU build tree's
+source directory, adding `--cupy` to exercise the device actions. It uses
+an eight-band kinetic inverse to estimate ten-band responses with a shifted
+threshold at two cutoffs, including a change to an external velocity.
+It checks both scalar and matrix bounds against dense calculations and
+rejects invalid specifications and an overly inaccurate initial trial.
 
 ## Including all Fourier products
 
