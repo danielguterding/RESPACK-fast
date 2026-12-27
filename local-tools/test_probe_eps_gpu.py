@@ -218,13 +218,34 @@ def check_gcr(xp):
     assert calls and fresh.max() < 1.e-11
     print(f'GCR: {step+1} updates, maximum residual {fresh.max():.6g}, '
           f'{calls} raw corrections, unit step growth {growth:.6g}', flush=True)
+    # A fictitious identity image makes the approximate residual zero.
+    # The fresh action sees this failed step and forces full precision
+    # for the rest of the solve. The estimate must contain the true answer.
+    columns = np.ones(3)
+    trial = xp.zeros_like(rhs)
+    checked = []
+
+    def exact(t):
+        checked.append(1)
+        return apply(t), 1.
+
+    record = probe.refine(x, trial, exact, lambda t: t.copy(), exact(trial), columns, 100,
+                          1.e-14, 3, xp, '', trial_image=lambda t: t.copy())
+    assert record['gcr_single_images'] == record['gcr_double_after'] == 1
+    assert len(checked)+1 == len(record['trace'])+len(record['gcr_raw_columns'])
+    assert record['trace'][1]['step'] == 1 and sum(record['trace'][1]['primal_norm']) > 1.
+    assert record['best_half_width_eV'] <= 1.e-14
+    exact_form = float(xp.sum(x.conj()*(xp.linalg.solve(a, x)-x)).real)
+    lo, hi = record['interval_correction_eV']
+    assert lo-1.e-12 <= exact_form <= hi+1.e-12
+    print('Rejected spurious convergence of an inexact GCR image', xp.__name__)
 
 
 def dense_check(small, large, interior, program, xp, panels):
     mesh = [3]*3
     a, b = [w4.run(root, mesh, selection='1-2', xp=np) for root in (small, large)]
     m = w4.run(interior, mesh, selection='1-2', xp=np)
-    for contrast, restart in ((None, 0), (2, 0), (2, 3)):
+    for contrast, restart, mixed in ((None, 0, False), (2, 0, False), (2, 3, False), (2, 3, True)):
         def form(y):
             if contrast is None:
                 return y[0, 0, 0, 0].real
@@ -234,13 +255,21 @@ def dense_check(small, large, interior, program, xp, panels):
         doc = probe.run(small, mesh, 2.71, program, contrast=contrast, iterations=3, goal_meV=1.e-7,
                         source_tolerance=1.e-8, dielectric_columns=cols, batch=3, field_batch=3 if restart else 1,
                         gcr=restart, final_batch=3 if restart else 0, gemm_batch=7 if restart else 0,
-                        sweep=[2.19], xp=xp)
+                        sweep=[2.19], xp=xp, gcr_single=mixed)
+        assert doc.get('gcr_single', False) is mixed
+        images = 0
         assert doc['gemm_batch'] == (7 if restart else 0)
         for block in doc['blocks']:
             for row in block['directions']:
                 steps = [v['step'] for v in row['trace']]
                 assert steps[0] == 0 and steps[-1] <= 3 and steps == sorted(set(steps))
                 assert len(row['gcr_raw_columns']) == (steps[-1] if restart else 0)
+                if mixed:
+                    assert 0 <= row['gcr_single_images'] <= steps[-1]
+                    images += row['gcr_single_images']
+        if mixed:
+            assert images > 0
+            print('Mixed GCR search images', images)
         old, target = form(a['W']), form(b['W'])
         mid = form(m['W'])
         sweep = doc['sweep']
@@ -325,13 +354,14 @@ def check_refinement(low, helper, xp):
         payload = np.frombuffer(data[4:-4], dtype='<c16')
         f.write_bytes(data[:4]+(payload*(1+5.e-6)).tobytes()+data[-4:])
         doc = probe.run(low, [3]*3, 1.64, helper, q=2, iterations=4, goal_meV=1.e-12,
-                        dielectric_columns=3, gcr=2, batch=3, xp=xp)
+                        dielectric_columns=3, gcr=2, batch=3, xp=xp, gcr_single=True)
         row = doc['blocks'][0]['directions'][0]
         assert not doc['complete'] and doc['goal_reached']
         assert 4.9e-6 < row['initial_relative_residual'] < 5.1e-6
         assert doc['change_eV'][0] <= 0. <= doc['change_eV'][1]
         assert abs(doc['change_vs_saved_eV'][0]) > 1.e-10
         assert len(row['source_trace']) >= 2 and row['source_gcr_raw_columns']
+        assert row['source_gcr_single_images'] >= 1 and row['gcr_single_images'] >= 1
         assert row['operator_passes'] == sum(len(row[p+s]) for p in ('', 'source_')
                                              for s in ('trace', 'gcr_raw_columns'))-1
     finally:
@@ -355,7 +385,8 @@ def check_matrices(root, program, xp):
                     raise AssertionError('Accepted invalid tile size')
             from benchmark_response import measure
             op.field_batch = 3
-            rows = measure(op, 0, [3, 5], 2)
+            rows = measure(op, 0, [3, 5], 2, gcr_single=True)
+            assert all(0. < r['trial']['relative_change'] < 1.e-4 for r in rows)
             assert op.gemm_batch == 3 and [r['gemm_batch'] for r in rows] == [3, 5]
             assert rows[0]['projection_pairs'] == 2*rows[1]['projection_pairs']
             op.field_batch = 1
@@ -369,6 +400,14 @@ def check_matrices(root, program, xp):
                 diff = float(xp.max(abs(action-other)))
                 if a < floor-1.e-13 or diff > 1.e-12:
                     raise ArithmeticError(f'Projection batch {batch} changed an action by {diff}')
+            # Keep zero and very small columns in the same batch.
+            scaled = yz.copy()
+            scaled[:, 0] = 0.
+            scaled[:, -1] *= 1.e-50
+            approx = op.trial_image(scaled, axis)
+            assert approx.dtype == xp.complex128 and not bool(approx[:, 0].any())
+            approx[:, -1] *= 1.e50
+            assert float(xp.max(abs(approx[:, 1:]-action[:, 1:]))) < 1.e-5
             op.field_batch, op.final_batch, op.batch, op.gemm_batch = 1, 0, 3, 3
             error = float(xp.max(abs(action-xp.hstack([xp.eye(len(inv))]*2))))
             worst = max(worst, error)

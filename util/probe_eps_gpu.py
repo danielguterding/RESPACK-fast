@@ -191,6 +191,37 @@ def gcr_update(yz, residual, history, raw, apply, precondition, xp):
     return after > .5*before
 
 
+class GCRImages:
+    """Optional approximate inner images, guarded by exact outer refreshes."""
+
+    def __init__(self, action, trial, xp):
+        self.action, self.trial, self.xp = action, trial, xp
+        self.requested = trial is not None
+        self.count, self.previous, self.fallback = 0, None, None
+
+    def begin(self, residual):
+        """Start a block. Switch permanently to the ordinary method on slow progress."""
+        if self.trial is None:
+            return
+        size = float(self.xp.linalg.norm(residual))
+        require(np.isfinite(size), 'Invalid fresh residual')
+        if self.previous is not None and size > .5*self.previous:
+            self.trial = None
+            self.fallback = self.count
+        self.previous = size
+
+    def __call__(self, direction):
+        if self.trial is None:
+            return self.action(direction)[0]
+        self.count += 1
+        return self.trial(direction)
+
+    def report(self):
+        if self.requested:
+            return dict(gcr_single_images=self.count, gcr_double_after=self.fallback)
+        return {}
+
+
 def gcr_block(yz, residual, raw, apply, precondition, count, factors, floor, goal, xp):
     """A bounded history, terminated early only to request a fresh evaluation."""
     history, counts = [], []
@@ -204,11 +235,12 @@ def gcr_block(yz, residual, raw, apply, precondition, count, factors, floor, goa
     return raw, counts
 
 
-def refine(x, yz, action, update, initial, factors, steps, goal, gcr, xp, label, observe=None):
+def refine(x, yz, action, update, initial, factors, steps, goal, gcr, xp, label, observe=None, *, trial_image=None):
     """Refine a pair of trial solutions. The initial action is shared by the two spheres."""
     t = x.shape[1]
     mid, best = np.zeros(t), np.full(t, np.inf)
     trace, raw_counts = [], []
+    images = GCRImages(action, trial_image, xp)
     raw = xp.zeros(2*t, dtype=bool)
     step = 0
     while True:
@@ -232,14 +264,15 @@ def refine(x, yz, action, update, initial, factors, steps, goal, gcr, xp, label,
                 observe(yz, ayaz, floor)
             break
         if gcr:
-            raw, counts = gcr_block(yz, residual, raw, lambda p: action(p)[0], update,
+            images.begin(residual)
+            raw, counts = gcr_block(yz, residual, raw, images, update,
                                     min(gcr, steps-step), factors, floor, goal, xp)
             raw_counts.extend(counts)
             step += len(counts)
         else:
             yz += update(residual)
             step += 1
-    return dict(trace=trace, gcr_raw_columns=raw_counts, best_half_width_eV=half,
+    return dict(**images.report(), trace=trace, gcr_raw_columns=raw_counts, best_half_width_eV=half,
                 interval_correction_eV=[float(factors@mid)-half, float(factors@mid)+half])
 
 
@@ -311,7 +344,7 @@ def combine_sweeps(cuts, blocks, bare, source_lo, source_hi):
                 point_change_eV=(points-old).tolist(), range_change_eV=(ranges-old).tolist())
 
 
-def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0, cuts=None, tail=None):
+def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0, cuts=None, tail=None, *, gcr_single=False):
     star = op.model.stars[op.iq]
     src = replace(star, blocks=[star.blocks[axis]])
     source_hash = digest(src.blocks[0])
@@ -322,9 +355,11 @@ def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0, cuts=Non
     def update(rhs, indices=low):
         return apply_inverse(rhs, indices, matrix, lambda: w4.inverse_panels(src, columns, xp), xp)
 
-    def restricted(p):
+    def restricted(p, mixed=False):
         full = xp.zeros((len(x), p.shape[1]), dtype=xp.complex128)
         full[low] = p
+        if mixed:
+            return op.trial_image(full, axis)[low]
         out, a = op.apply(full, axis)
         return out[low], a
 
@@ -357,16 +392,21 @@ def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0, cuts=Non
         remaining = .5*goal
     else:
         small = refine(x[low], yz[low], restricted, lambda p: update(p, compact), (ayaz[low], floor),
-                       factors, steps if gcr else 0, .5*goal, gcr, xp, label+' source' if gcr else '')
+                       factors, steps if gcr else 0, .5*goal, gcr, xp, label+' source' if gcr else '',
+                       trial_image=(lambda p: restricted(p, True)) if gcr_single else None)
         remaining = max(0., goal-small['best_half_width_eV'])
     large = refine(x, yz, lambda p: op.apply(p, axis), update, (ayaz, floor), factors, steps,
-                   remaining, gcr, xp, label+' target', observe=measure if tail is not None else None)
+                   remaining, gcr, xp, label+' target', observe=measure if tail is not None else None,
+                   trial_image=(lambda p: op.trial_image(p, axis)) if gcr_single else None)
     if shared:
         small = large
         passes = len(large['trace'])+len(large['gcr_raw_columns'])
         extra['shared_refinement'] = True
     else:
         passes = sum(len(d['trace'])+len(d['gcr_raw_columns']) for d in (small, large))-1
+    if gcr_single:
+        extra.update(source_gcr_single_images=small['gcr_single_images'],
+                     source_gcr_double_after=small['gcr_double_after'])
     require(source_hash == digest(src.blocks[0]), 'Small inverse changed during iteration')
     return dict(direction=axis+1, inverse_sha256=source_hash, initial_relative_residual=error,
                 scale_eV=factors.tolist(), operator_passes=passes, **extra, **large,
@@ -381,7 +421,7 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
         goal_meV=.01, source_tolerance=1.e-5, batch=16, field_batch=1, final_batch=0, gemm_batch=0, scratch=None, velocity=None,
         dielectric_columns=0, gcr=0, sweep=None, all_products=False, extend_density=False, xp=np,
         tail_edge_ry=None, tail_audit=None, tail_qe=None, tail_steps=0, tail_variance=False,
-        operator_spec=None, tail_geometry=False, tail_batch=0, tail_single=False):
+        operator_spec=None, tail_geometry=False, tail_batch=0, tail_single=False, gcr_single=False):
     tic = time.perf_counter()
     require(density_matrix is None or (orbital is None and contrast is None),
             'Choose orbital labels or a density matrix')
@@ -401,6 +441,8 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
             and type(final_batch) is int and final_batch >= 0
             and dielectric_columns >= 0 and type(gcr) is int and gcr >= 0,
             'Invalid cutoff, iteration or memory parameters')
+    require(isinstance(gcr_single, bool) and (not gcr_single or (iterations > 0 and gcr > 0)),
+            'Use --gcr-single with positive --gcr and --iterations')
     cuts = None if sweep is None else sweep_points(model.source_cutoff, cutoff, sweep)
     ids = list(range(len(model.stars))) if q is None else [q-1]
     require(0 <= ids[0] < len(model.stars), 'Invalid one-based irreducible point')
@@ -451,7 +493,8 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
         directions = []
         total += bare
         for axis in range(len(star.blocks)):
-            row = solve(op, axis, x, scales, iterations, target, source_tolerance, dielectric_columns, xp, gcr, cuts, tail)
+            row = solve(op, axis, x, scales, iterations, target, source_tolerance, dielectric_columns,
+                        xp, gcr, cuts, tail, gcr_single=gcr_single)
             directions.append(row)
             half_meV += 1000*row['best_half_width_eV']
             source_half_meV += 1000*row['source_half_width_eV']
@@ -468,6 +511,8 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
     require(np.isfinite(total).all() and old_lo <= old_hi and lo <= hi, 'Invalid total')
     change_half_meV = source_half_meV+half_meV
     extra = {}
+    if gcr_single:
+        extra['gcr_single'] = True
     if cuts is not None:
         extra['sweep'] = combine_sweeps(cuts, blocks, bare, old_lo, old_hi)
     if support is not None:
@@ -516,6 +561,8 @@ def main():
     parser.add_argument('--iterations', type=int, default=3, help='Maximum updates after the initial probe')
     parser.add_argument('--gcr', type=int, default=0, metavar='N',
                         help='Use generalized conjugate residual with restart after N updates')
+    parser.add_argument('--gcr-single', action='store_true',
+                        help='Use complex64 projections for GCR proposals and double-precision residuals')
     parser.add_argument('--goal-mev', type=float, default=.01, help='Numerical half-width target for the change in meV')
     parser.add_argument('--source-tolerance', type=float, default=1.e-5, help='Small inverse residual test')
     parser.add_argument('--batch', type=int, default=16, help='Initial bands per FFT batch')
@@ -561,7 +608,7 @@ def main():
               all_products=args.all_products, extend_density=args.extend_density, xp=xp,
               tail_edge_ry=args.tail_edge_ry, tail_audit=args.tail_audit, tail_qe=args.tail_qe,
               tail_steps=args.tail_steps, tail_variance=args.tail_variance, tail_geometry=args.tail_geometry,
-              tail_batch=args.tail_batch, tail_single=args.tail_single)
+              tail_batch=args.tail_batch, tail_single=args.tail_single, gcr_single=args.gcr_single)
     text = json.dumps(doc, indent=2, allow_nan=False)
     with args.output.open('x') as out:
         out.write(text+'\n')

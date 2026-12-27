@@ -20,7 +20,7 @@ import numpy as np
 
 import calc_w4_gpu as w4
 from calc_w4_gpu import clear, host, require
-from probe_eps_gpu import apply_inverse, gcr_update, mixture
+from probe_eps_gpu import GCRImages, apply_inverse, gcr_update, mixture
 from scan_bands import digest
 from static_response import Model, Response
 
@@ -139,10 +139,11 @@ def width(a):
     return max(0., float(np.linalg.eigvalsh(a)[-1]))
 
 
-def refine(x, yz, d, initial, action, update, limit, gcr, goal, xp, observe=None):
+def refine(x, yz, d, initial, action, update, limit, gcr, goal, xp, observe=None, *, trial_image=None):
     """Refresh all columns together. Keep the best complete matrix inequality."""
     best = None
     trace, counts = [], []
+    images = GCRImages(action, trial_image, xp)
     raw = xp.zeros(yz.shape[1], dtype=bool)
     step = 0
     while True:
@@ -159,19 +160,20 @@ def refine(x, yz, d, initial, action, update, limit, gcr, goal, xp, observe=None
                 best['band_tail']['step'] = step
             break
         if gcr:
+            images.begin(res)
             history = []
             for _ in range(min(limit-step, gcr)):
                 counts.append(int(raw.sum()))
-                raw = gcr_update(yz, res, history, raw, lambda p: action(p)[0], update, xp)
+                raw = gcr_update(yz, res, history, raw, images, update, xp)
                 step += 1
             del history
         else:
             yz += update(res)
             step += 1
-    return dict(**best, trace=trace, gcr_raw_columns=counts)
+    return dict(**best, **images.report(), trace=trace, gcr_raw_columns=counts)
 
 
-def compare(op, axis, x, d, steps, gcr, check, columns, goal, xp, tail=None):
+def compare(op, axis, x, d, steps, gcr, check, columns, goal, xp, tail=None, *, gcr_single=False):
     star = op.model.stars[op.iq]
     src = replace(star, blocks=[star.blocks[axis]])
     signature = digest(src.blocks[0])
@@ -182,9 +184,11 @@ def compare(op, axis, x, d, steps, gcr, check, columns, goal, xp, tail=None):
     def update(rhs, indices=low):
         return apply_inverse(rhs, indices, matrix, lambda: w4.inverse_panels(src, columns, xp), xp)
 
-    def restricted(p):
+    def restricted(p, mixed=False):
         full = xp.zeros((len(x), p.shape[1]), dtype=xp.complex128)
         full[low] = p
+        if mixed:
+            return op.trial_image(full, axis)[low]
         out, a = op.apply(full, axis)
         return out[low], a
 
@@ -208,10 +212,12 @@ def compare(op, axis, x, d, steps, gcr, check, columns, goal, xp, tail=None):
         remaining = .5*goal
     else:
         small = refine(x[low], yz[low], d, (ayaz[low], floor), restricted,
-                       lambda p: update(p, compact), steps if gcr else 0, gcr, .5*goal, xp)
+                       lambda p: update(p, compact), steps if gcr else 0, gcr, .5*goal, xp,
+                       trial_image=(lambda p: restricted(p, True)) if gcr_single else None)
         remaining = max(0., goal-small['half_width_eV'])
     large = refine(x, yz, d, (ayaz, floor), lambda p: op.apply(p, axis), update,
-                   steps, gcr, remaining, xp, observe=measure_tail if tail is not None else None)
+                   steps, gcr, remaining, xp, observe=measure_tail if tail is not None else None,
+                   trial_image=(lambda p: op.trial_image(p, axis)) if gcr_single else None)
     require(signature == digest(src.blocks[0]), 'Small inverse changed during iteration')
     if shared:
         small = {k:v for k, v in large.items() if k != 'band_tail'}
@@ -233,7 +239,8 @@ def interval(c, e):
 def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.01, source_tolerance=1.e-5,
         batch=16, field_batch=1, final_batch=0, gemm_batch=0, scratch=None, velocity=None, stream_orbitals=False,
         dielectric_columns=0, gcr=3, xp=np, tail_edge_ry=None, tail_audit=None, tail_qe=None, tail_steps=0, tail_variance=False,
-        all_products=False, extend_density=False, operator_spec=None, tail_geometry=False, tail_batch=0, tail_single=False):
+        all_products=False, extend_density=False, operator_spec=None, tail_geometry=False, tail_batch=0, tail_single=False,
+        gcr_single=False):
     tic = time.perf_counter()
     model = Model(root, mesh, velocity, operator_spec=operator_spec)
     support = None
@@ -250,6 +257,8 @@ def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.0
             and type(gemm_batch) is int and gemm_batch >= 0
             and type(final_batch) is int and final_batch >= 0 and type(gcr) is int and gcr >= 0
             and type(dielectric_columns) is int and dielectric_columns >= 0, 'Invalid probe settings')
+    require(isinstance(gcr_single, bool) and (not gcr_single or (iterations > 0 and gcr > 0)),
+            'Use --gcr-single with positive --gcr and --iterations')
     command = Path(program).resolve(strict=True)
     identity, basis_hash = digest(command), digest(basis)
     c = coefficients(basis, model.nw)
@@ -299,7 +308,8 @@ def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.0
         bare += part
         rows = []
         for axis in range(len(star.blocks)):
-            row = compare(op, axis, x, d, iterations, gcr, source_tolerance, dielectric_columns, target, xp, tail)
+            row = compare(op, axis, x, d, iterations, gcr, source_tolerance, dielectric_columns,
+                          target, xp, tail, gcr_single=gcr_single)
             rows.append(row)
             old += row['saved_correction_eV']
             center += row['source']['center_eV']
@@ -316,6 +326,8 @@ def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.0
             and digest(command) == identity, 'Inputs changed during subspace probe')
     change = interval(added+other-center, rad+err)
     extra = {}
+    if gcr_single:
+        extra['gcr_single'] = True
     if tail is not None:
         extra['band_tail'] = tail.summary(blocks, bare+added, bare+center, err, interval)
     if support is not None:
@@ -353,6 +365,8 @@ def main():
     parser.add_argument('--q', type=int, help='One irreducible point, numbered from one')
     parser.add_argument('--iterations', type=int, default=3)
     parser.add_argument('--gcr', type=int, default=3, help='Restart interval, zero for unit updates')
+    parser.add_argument('--gcr-single', action='store_true',
+                        help='Use complex64 projections for GCR proposals and double-precision residuals')
     parser.add_argument('--goal-mev', type=float, default=.01, help='Operator norm half-width for the change')
     parser.add_argument('--source-tolerance', type=float, default=1.e-5)
     parser.add_argument('--batch', type=int, default=16)

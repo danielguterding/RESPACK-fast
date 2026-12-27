@@ -17,7 +17,7 @@ from scan_bands import digest
 from static_response import Model, Response
 
 
-def measure(op, axis, widths, columns, rounds=1):
+def measure(op, axis, widths, columns, rounds=1, *, gcr_single=False):
     """Compare every column and independently check the adjoint bilinear identity."""
     require(rounds >= 1 and columns >= 1 and len(widths) and min(widths) >= 1,
             'Choose positive sizes and at least one measured round')
@@ -36,35 +36,51 @@ def measure(op, axis, widths, columns, rounds=1):
         if xp is not np:
             xp.cuda.get_current_stream().synchronize()
 
+    def compare(other):
+        u, v = np.hsplit(other-fields, 2)
+        denom = max(norm(z)*norm(u), norm(y)*norm(v), 1.e-14)
+        error = float(norm(z.conj().T@u-v.conj().T@y)/denom)
+        diff = float(norm(other-ref)/max(norm(ref-fields), 1.e-14))
+        require(np.isfinite([error, diff]).all(), 'Nonfinite comparison')
+        return error, diff
+
+    def timed(width, mixed):
+        nonlocal ref, lower
+        clear(xp)
+        times, adj, delta = [], 0., 0.
+        for _ in range(rounds+1):
+            sync()
+            tic = time.perf_counter()
+            if mixed:
+                out = op.trial_image(yz, axis)
+            else:
+                out, floor = op.apply(yz, axis)
+            sync()
+            times.append(time.perf_counter()-tic)
+            other = host(xp, out)
+            if ref is None:
+                ref, lower = other, floor
+            if not mixed:
+                require(abs(floor-lower) <= 1.e-12, 'Inconsistent positivity check')
+            error, diff = compare(other)
+            adj, delta = max(adj, error), max(delta, diff)
+            require(max(adj, delta) < (1.e-4 if mixed else 1.e-9),
+                    f'Inconsistent action at width {width}, adjoint {adj:g}, relative change {delta:g}')
+            del out
+        result = dict(warmup_s=times[0], seconds=times[1:], median_s=float(np.median(times[1:])),
+                      relative_change=delta, adjoint=adj)
+        print(f'width={width} pairs={pairs} mixed={mixed} median={result["median_s"]:.6g}s '
+              f'delta={delta:.6g} adjoint={adj:.6g}', flush=True)
+        return result
+
     try:
         for width in dict.fromkeys((op.batch, *widths)):
             op.gemm_batch = width
-            clear(xp)
-            times, adj, delta = [], 0., 0.
-            for _ in range(rounds+1):
-                sync()
-                tic = time.perf_counter()
-                out, floor = op.apply(yz, axis)
-                sync()
-                times.append(time.perf_counter()-tic)
-                other = host(xp, out)
-                u, v = np.hsplit(other-fields, 2)
-                denom = max(norm(z)*norm(u), norm(y)*norm(v), 1.e-14)
-                error = float(norm(z.conj().T@u-v.conj().T@y)/denom)
-                if ref is None:
-                    ref, lower = other, floor
-                diff = float(norm(other-ref)/max(norm(ref-fields), 1.e-14))
-                require(np.isfinite([error, diff]).all(), 'Nonfinite comparison')
-                adj, delta = max(adj, error), max(delta, diff)
-                require(abs(floor-lower) <= 1.e-12 and max(adj, delta) < 1.e-9,
-                        f'Inconsistent action at width {width}, adjoint {adj:g}, relative change {delta:g}')
-                del out
             pairs = sum(1 for _ in op.batches())*ceil(op.model.occ/width)*ceil(2*columns/op.field_batch)
-            rows.append(dict(gemm_batch=width, projection_pairs=pairs, warmup_s=times[0],
-                             seconds=times[1:], median_s=float(np.median(times[1:])),
-                             relative_change=delta, adjoint=adj))
-            print(f'width={width} pairs={pairs} median={rows[-1]["median_s"]:.6g}s '
-                  f'delta={delta:.6g} adjoint={adj:.6g}', flush=True)
+            row = dict(gemm_batch=width, projection_pairs=pairs, **timed(width, False))
+            if gcr_single:
+                row['trial'] = timed(width, True)
+            rows.append(row)
     finally:
         op.gemm_batch = original
     return rows
@@ -88,6 +104,8 @@ def main():
     cli.add_argument('--final-batch', type=int, default=0)
     cli.add_argument('--rounds', type=int, default=1)
     cli.add_argument('--columns', type=int, help='Fields per sign, default is the size of the star')
+    cli.add_argument('--gcr-single', action='store_true',
+                     help='Also time approximate search images against the same full action')
     cli.add_argument('--numpy', action='store_true')
     arg = cli.parse_args()
     require(not arg.output.exists(), 'Choose a new report file')
@@ -110,7 +128,7 @@ def main():
     grid = tuple(int(a//b) for a, b in zip(shape, model.mesh))
     op = Response(model, arg.q-1, cutoff, grid, arg.batch, command, arg.scratch, xp,
                   field_batch=arg.field_batch, final_batch=arg.final_batch)
-    results = measure(op, arg.axis-1, arg.gemm_batch, columns, arg.rounds)
+    results = measure(op, arg.axis-1, arg.gemm_batch, columns, arg.rounds, gcr_single=arg.gcr_single)
     require(digest(command) == sha and model.fingerprints == model.verify(), 'Changed inputs')
     doc = dict(source_sha256=model.fingerprints, weights_sha256=sha, backend=xp.__name__,
                backend_version=xp.__version__,

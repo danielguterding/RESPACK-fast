@@ -102,11 +102,18 @@ def check(root, args, external, xp):
                   final_batch=3, batch=2, gemm_batch=3, dielectric_columns=4, goal_meV=1.e-8, xp=xp)
     rejected(lambda: probe.run(src, [3]*3, 1.64, args.weights, q=1, **kwargs), 'reconstruction error')
     kwargs['source_tolerance'] = 1.
+    for options in [dict(iterations=0), dict(gcr=0)]:
+        rejected(lambda: probe.run(src, [3]*3, 1.64, args.weights, gcr_single=True,
+                                   **dict(kwargs, **options)), '--gcr-single')
+        rejected(lambda: sub.run(src, [3]*3, 1.64, args.weights, basis, gcr_single=True,
+                                 **dict(kwargs, **options)), '--gcr-single')
     for cut, ref in [(1.64, low), (2.71, hi)]:
         tail = {} if external else dict(tail_edge_ry=2.3)
+        kwargs['gcr_single'] = external or cut == 2.71
         doc = probe.run(src, [3]*3, cut, args.weights, **kwargs, **tail)
         matrix = sub.run(src, [3]*3, cut, args.weights, basis, **kwargs, **tail)
         for out in (doc, matrix):
+            assert out.get('gcr_single', False) is kwargs['gcr_single']
             assert out['trial_operator']['specification'] == params
             assert out['trial_operator']['saved_inverse'] == 'trial only'
             assert out['trial_operator']['first_final_band'] == 4
@@ -117,6 +124,9 @@ def check(root, args, external, xp):
                     if cut == 1.64:
                         target = v.get('target', v)
                         assert v['shared_refinement']
+                        if external:
+                            source = v['source']['gcr_single_images'] if 'source' in v else v['source_gcr_single_images']
+                            assert source == target['gcr_single_images']
                         assert v['operator_passes'] == len(target['trace'])+len(target['gcr_raw_columns'])
         assert abs(doc['source_eV']-old[0, 0]) < 2.e-11
         np.testing.assert_allclose(matrix['saved_eV'], old, rtol=0., atol=2.e-11)

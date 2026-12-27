@@ -627,6 +627,51 @@ same diagnostics for the smaller solve. `operator_passes` includes
 the checks. An iteration limit or loss of precision can prevent
 reaching the requested half-width.
 
+### Single precision inside GCR
+
+On devices where the large complex double matrix products are
+expensive, try `--gcr 3 --iterations 6 --gcr-single`. Either
+probe supports this option with a positive block length and
+update count. It affects just the two final-band projections
+for each **search direction**. Their inputs are converted to
+complex single precision. Each direction is scaled by its largest
+entry magnitude before the action and rescaled afterward. This
+keeps small residuals representable and preserves zero columns.
+The forward and inverse FFTs, tetrahedron weights, velocity checks,
+optical terms, GCR orthogonalization and accumulation remain in
+double precision.
+
+At nonzero momentum the code uploads the final frame in single
+precision for these updates. At the optical point the kinetic
+velocity still needs the double-precision frame. Budget an extra
+eight bytes per complex entry of the current final-band panel for
+the single-precision copy there. Use `--final-batch` when needed.
+
+Approximate images can lead to incorrect **recurrence** residuals.
+The initial action, every refreshed residual and the final actions
+used for the [band bounds](README-band-tail.md) always run in
+double precision, including the positivity test. Only these
+evaluations enter the reported intervals. When the Frobenius norm
+of the fresh joint primal and adjoint residual fails to fall by
+a factor of two over a block, all subsequent updates for that
+endpoint use the ordinary GCR algorithm. This rule makes the
+convergence argument independent of the quality of the approximate
+images, assuming finite updates and exact outer checks. Either
+the joint residual halves after every block, or the algorithm
+switches permanently to the preceding two-step contraction. As for
+the regular calculation, finite precision can limit the attainable
+accuracy. The program rejects nonfinite states.
+
+The report records `gcr_single=true` when requested,
+`gcr_single_images` for the number of approximate passes and
+`gcr_double_after` for the update count at the switch, or `null`
+if there was no switch. The scalar probe uses the prefix `source_`
+for the smaller solve. The matrix probe places these counts under
+`source` and `target`. If one refinement is shared by identical
+spheres, count its images once. An initial trial meeting the goal
+needs no search images. The separate `--tail-single` controls only
+the optional one-electron trial solves.
+
 ## Tiling the dielectric action
 
 Four independent settings control the working arrays on the device.
@@ -699,6 +744,12 @@ full response minus identity and the independent bilinear adjoint
 identity on the same random complex fields at every size. Use this
 to choose a tile on the target device. A successful timing run
 does not measure screening convergence.
+
+Add `--gcr-single` to time the proposed search images too. Each
+`trial` entry includes its own warm-up, times, deviation from
+the first double result and adjoint consistency statistic. The
+diagnostic thresholds are $10^{-4}$ for the trial and $10^{-9}$
+for the full action. Neither enters a residual bound.
 
 ## Limits, resources and verification
 

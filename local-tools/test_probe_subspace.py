@@ -98,10 +98,15 @@ def comparison(low, high, helper, folder, xp):
     a, b = [w4.run(p, [3]*3, xp=np) for p in (low, high)]
     v, x, y = form(a['V']), form(a['W']), form(b['W'])
     assert abs(x[0, 3]) > 1.e-6 and np.max(abs(y-x)) > 1.e-5
-    for iterations in (0, 3):
+    for iterations, mixed in ((0, False), (3, False), (3, True)):
         data = sub.run(low, [3]*3, 2.71, helper, basis, iterations=iterations, goal_meV=1.e-7,
                        field_batch=5, batch=2, gemm_batch=3, stream_orbitals=bool(iterations),
-                       dielectric_columns=4 if iterations else 0, gcr=iterations, xp=xp)
+                       dielectric_columns=4 if iterations else 0, gcr=iterations, xp=xp, gcr_single=mixed)
+        assert data.get('gcr_single', False) is mixed
+        if mixed:
+            images = sum(v['target']['gcr_single_images'] for b in data['blocks'] for v in b['directions'])
+            assert images > 0
+            print('Mixed basis GCR search images', images)
         np.testing.assert_allclose(data['bare_eV'], v, atol=1.e-11, rtol=0.)
         np.testing.assert_allclose(data['saved_eV'], x, atol=1.e-11, rtol=0.)
         verify(data['source'], x)

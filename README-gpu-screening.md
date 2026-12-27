@@ -39,7 +39,10 @@ a simultaneous increase in the dielectric cutoff. With a shifted
 trial, [reuse its residual at every quadrature node](README-band-tail.md#reusing-the-residual-at-all-quadrature-nodes)
 to retain information on spectral variance. Both probes can
 [group more projector products and use single precision for trial solves](README-band-tail.md#choosing-the-trial-precision-and-batch-size)
-while measuring fresh residuals in double precision. The optional
+while measuring fresh residuals in double precision. For the
+[dielectric iteration](README-probe-eps.md#single-precision-inside-gcr),
+`--gcr-single` uses single precision for search projections with
+automatic fallback on slow progress. The optional
 [tetrahedron geometry calculation](README-band-tail.md#using-the-other-three-vertices-and-the-occupied-fraction)
 uses the energy floors of adjacent vertices and integrates the
 partial occupations for the omitted-band bounds.

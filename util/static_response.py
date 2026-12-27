@@ -265,11 +265,12 @@ def normalized_fft(rows, index, shape, xp):
     return xp.fft.ifftn(out.reshape((len(rows), *shape)), axes=(1, 2, 3))*prod(shape)
 
 
-def device_rows(x, sign, xp):
+def device_rows(x, sign, xp, *, single=False):
     """Upload a large Fortran record table in pieces, conjugating in place for reversal."""
-    a = xp.empty(x.shape, dtype=xp.complex128)
+    dtype = np.complex64 if single else np.complex128
+    a = xp.empty(x.shape, dtype=dtype)
     for start in range(0, len(x), 256):
-        a[start:start+256] = xp.asarray(np.ascontiguousarray(x[start:start+256]))
+        a[start:start+256] = xp.asarray(np.ascontiguousarray(x[start:start+256], dtype=dtype))
     if sign == -1:
         a.imag *= -1
     return a
@@ -367,12 +368,13 @@ class Response:
             tile[sl] = normalized_fft(rows[sl]*phase, index, self.shape, self.xp)
         return tile
 
-    def sources(self, left, pot, ib, pb):
+    def sources(self, left, pot, ib, pb, *, single=False):
         """Gather FFT products in field-major order, conjugated for the first GEMM."""
         xp = self.xp
+        dtype = xp.complex64 if single else xp.complex128
         tile = None
         if len(left) > self.batch:
-            tile = xp.empty((len(pot), len(left), len(pb)), dtype=xp.complex128)
+            tile = xp.empty((len(pot), len(left), len(pb)), dtype=dtype)
         for start in range(0, len(left), self.batch):
             sl = slice(start, start+self.batch)
             count = len(pot)*len(left[sl])
@@ -383,7 +385,7 @@ class Response:
             del rhs
             data.imag *= -1.
             if tile is None:
-                return data
+                return data.astype(dtype, copy=False)
             tile[:, sl] = data.reshape(len(pot), -1, len(pb))
             del data
         return tile.reshape(-1, len(pb))
@@ -401,7 +403,24 @@ class Response:
             del right
 
     def apply(self, yz, axis):
-        """Columns 0:t use A and t:2t use A*. Return the actions and a lower bound for Re A."""
+        """Apply A and A* in double precision and check a floor on Re A."""
+        return self._action(yz, axis, False)
+
+    def trial_image(self, yz, axis):
+        """Approximate GCR search images only. No floor or interval is returned."""
+        xp = self.xp
+        require(yz.ndim == 2 and yz.shape[0] == len(self.keep) and yz.shape[1] > 0
+                and yz.dtype == xp.complex128, 'Bad GCR direction')
+        # Preserve the scale of even tiny residuals through the two
+        # complex64 products. A zero direction remains zero.
+        magnitude = xp.max(xp.abs(yz), axis=0)
+        scale = xp.where(magnitude > 0., magnitude, 1.)
+        out = self._action(yz/scale, axis, True)*scale
+        require(bool(xp.isfinite(out).all()), 'Nonfinite GCR trial image')
+        return out
+
+    def _action(self, yz, axis, mixed):
+        """Columns 0:t use A and t:2t use A*. Only apply() checks positivity."""
         xp, m = self.xp, self.model
         require(yz.ndim == 2 and yz.shape[0] == len(self.keep) and yz.shape[1] > 0
                 and yz.shape[1] % 2 == 0 and 0 <= axis < (3 if self.gamma else 1)
@@ -412,7 +431,7 @@ class Response:
         total = xp.zeros_like(pot)
         head = xp.zeros(nc, dtype=xp.complex128)
         loss = 0.
-        previous, virtual = None, None
+        previous, virtual, optical_frame = None, None, None
         for k, first, last in self.batches():
             l = self.dest[k]
             i, j = m.ids[k], m.ids[l]
@@ -421,8 +440,15 @@ class Response:
             g, coeff = m.states[i]
             gv, other = m.states[j]
             if key != previous:
-                del virtual
-                virtual = device_rows(other[first:last], target.reversal, xp)
+                del virtual, optical_frame
+                # The optical operator and its velocity checks always use
+                # the original coefficients, even for an approximate image.
+                if mixed and self.gamma:
+                    optical_frame = device_rows(other[first:last], target.reversal, xp)
+                    virtual = optical_frame.astype(xp.complex64)
+                else:
+                    optical_frame = None
+                    virtual = device_rows(other[first:last], target.reversal, xp, single=mixed)
                 previous = key
             occ = device_rows(coeff[:m.occ], member.reversal, xp)
             a, pa = physical(member, g, m.den)
@@ -431,8 +457,11 @@ class Response:
             pa, pb = xp.asarray(pa), xp.asarray(pb)
             w = self.scale*self.weights[first-m.skip:last-m.skip, :, k].T
             w *= 1.-m.prob[k, :m.occ, None]*m.prob[l, None, first:last]
-            opt = self.optical(axis, k, a, occ, virtual, first) if self.gamma else None
-            loss += negative_cost(w, self.invg, opt, occ, virtual, xp)
+            opt = None
+            if self.gamma:
+                opt = self.optical(axis, k, a, occ, optical_frame if mixed else virtual, first)
+            if not mixed:
+                loss += negative_cost(w, self.invg, opt, occ, virtual, xp)
             weight = xp.asarray(w)
             for start in range(0, m.occ, self.gemm_batch):
                 sl = slice(start, min(start+self.gemm_batch, m.occ))
@@ -444,9 +473,11 @@ class Response:
                     group = slice(col, stop)
                     size = stop-col
                     rows = size*len(left)
-                    src = self.sources(left, pot[group], ib, pb)
+                    src = self.sources(left, pot[group], ib, pb, single=mixed)
                     amp = (src@virtual.T).conj().reshape(size, len(left), -1)
                     del src
+                    if mixed:
+                        amp = amp.astype(xp.complex128)
                     if self.gamma:
                         amp += yz[self.zero, group, None, None]*opt[sl]
                     split = max(0, min(stop, nc//2)-col)
@@ -456,18 +487,22 @@ class Response:
                         amp[split:] *= weight[sl].conj()
                     if self.gamma:
                         head[group] += xp.sum(opt[sl].conj()*amp, axis=(1, 2), dtype=xp.complex128)
+                    if mixed:
+                        amp = amp.astype(xp.complex64)
                     projected = (amp.reshape(rows, -1)@virtual).reshape(size, len(left), -1)
                     del amp
                     self.accumulate(total[group], projected, left, ib, pb)
                     del projected
                 del left
             del occ, opt, weight
-        del virtual, pot
+        del virtual, optical_frame, pot
         output = yz.copy()
         for col in range(nc):
             output[:, col] += xp.fft.fftn(total[col]).ravel()[self.idx]*inv/prod(self.shape)
         if self.gamma:
             output[self.zero, :] += head
+        if mixed:
+            return output
         require(0 <= loss < 1 and bool(xp.isfinite(output).all()),
                 'Lost positivity or nonfinite dielectric action')
         return output, 1.-loss
