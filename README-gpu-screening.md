@@ -12,7 +12,8 @@ in the tensor step. For cutoff scans,
 [reduce an existing static inverse](README-reduce-eps.md) to several
 smaller dielectric cutoffs with one GPU. Use a
 [matrix-free probe](README-probe-eps.md) to check a larger dielectric
-cutoff for selected interactions. For increasing band limits,
+cutoff for selected interactions and [all intervening cutoffs](README-probe-eps.md#bounding-every-intermediate-cutoff).
+For increasing band limits,
 [reuse the static band sum](README-band-scan.md) and compute just the
 additional transitions. To bound how far later bands can reverse a
 measured decrease, [check passivity](README-w4-gpu.md#can-more-bands-undo-a-decrease)

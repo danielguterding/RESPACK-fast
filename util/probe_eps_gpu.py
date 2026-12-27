@@ -241,7 +241,75 @@ def refine(x, yz, action, update, initial, factors, steps, goal, gcr, xp, label)
                 interval_correction_eV=[float(factors@mid)-half, float(factors@mid)+half])
 
 
-def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0):
+def sweep_points(source, target, interior):
+    """Include both endpoints and require strictly ordered intermediate cutoffs."""
+    cuts = np.asarray([source, *interior, target], dtype=float)
+    require(cuts.ndim == 1 and np.isfinite(cuts).all() and cuts[0] > 0. and np.all(np.diff(cuts) > 0.),
+            'Sweep cutoffs must lie strictly between the source and target in increasing order')
+    return cuts
+
+
+def sweep_block(cuts, energy, x, yz, ayaz, floor, factors, xp):
+    """Restrict the first products to every intermediate sphere.
+
+    Accumulate the three sufficient statistics for each column. Keep
+    only a single column's worth of high-frequency data on the host.
+    """
+    t = x.shape[1]
+    require(0 < floor <= 1 and yz.shape == ayaz.shape == (len(x), 2*t)
+            and factors.shape == (t,) and np.all(factors > 0.) and np.isfinite(factors).all()
+            and energy.shape == (len(x),) and np.all((energy >= 0.) & (energy <= cuts[-1])),
+            'Bad sweep inputs')
+    low = np.flatnonzero(energy <= cuts[0])
+    high = np.flatnonzero(energy > cuts[0])
+    require(len(low) > 0 and not bool(xp.any(yz[xp.asarray(high)] != 0.)),
+            'Cutoff sweep needs trials supported in the source sphere')
+    high = high[np.argsort(energy[high], kind='stable')]
+    # Include an entire group of equal squared momenta at once.
+    stops = np.r_[0, np.flatnonzero(np.diff(energy[high]) > 0.)+1, len(high)] if len(high) else np.array([0])
+    levels = np.r_[cuts[0], energy[high[stops[1:]-1]]]
+    steps = np.searchsorted(levels, cuts, side='right')-1
+    ends = np.zeros((len(levels), 2))
+    for j in range(t):
+        v = x[:, j]
+        r, s = v-ayaz[:, j], v-ayaz[:, j+t]
+        c = v.conj()*(yz[:, j]-v)+yz[:, j+t].conj()*r+s.conj()*r/(2*floor)
+        terms = host(xp, xp.stack((c.real, xp.abs(r)**2, xp.abs(s)**2)))
+        total = np.empty((3, len(high)+1))
+        total[:, 0] = 0.
+        np.cumsum(terms[:, high], axis=1, out=total[:, 1:])
+        center, rr, ss = total[:, stops]+np.sum(terms[:, low], axis=1)[:, None]
+        radius = np.sqrt(rr)*np.sqrt(ss)/(2*floor)
+        ends[:, 0] += factors[j]*(center-radius)
+        ends[:, 1] += factors[j]*(center+radius)
+    require(np.isfinite(ends).all() and np.all(ends[:, 0] <= ends[:, 1]), 'Invalid sweep limits')
+    ranges, locations = [], []
+    for i, (start, stop) in enumerate(zip(steps, steps[1:])):
+        block = ends[start:stop+1]
+        a, b = block[:, 0].argmin(), block[:, 1].argmax()
+        ranges.append([float(block[a, 0]), float(block[b, 1])])
+        locations.append(np.maximum(cuts[i], levels[start+np.array([a, b])]).tolist())
+    return dict(orders=(len(low)+stops[steps]).tolist(), distinct_orders=len(levels),
+                point_correction_eV=ends[steps].tolist(), range_correction_eV=ranges,
+                range_extrema_Ry=locations)
+
+
+def combine_sweeps(cuts, blocks, bare, source_lo, source_hi):
+    """Sum point intervals and bounds valid throughout each closed range."""
+    points = np.full((len(cuts), 2), float(bare))
+    ranges = np.full((len(cuts)-1, 2), float(bare))
+    for b in blocks:
+        for row in b['directions']:
+            data = row['sweep']
+            points += data['point_correction_eV']
+            ranges += data['range_correction_eV']
+    require(np.isfinite(points).all() and np.isfinite(ranges).all(), 'Nonfinite cutoff sweep')
+    old = np.array([source_hi, source_lo])
+    return dict(cutoffs_Ry=cuts.tolist(), point_eV=points.tolist(), range_eV=ranges.tolist(),
+                point_change_eV=(points-old).tolist(), range_change_eV=(ranges-old).tolist())
+
+
+def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0, cuts=None):
     star = op.model.stars[op.iq]
     src = replace(star, blocks=[star.blocks[axis]])
     source_hash = digest(src.blocks[0])
@@ -271,6 +339,10 @@ def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0):
     del rhs
     base = host(xp, dot(x[low], yz[low, :t]-x[low], xp)).real
 
+    extra = {}
+    if cuts is not None:
+        extra['sweep'] = sweep_block(cuts, star.norm2[op.keep], x, yz, ayaz, floor, factors, xp)
+
     # At step zero the trials vanish outside the original sphere.
     # Restriction recovers the small-sphere operator on these columns.
     label = f'q={op.iq+1} direction={axis+1}'
@@ -281,7 +353,7 @@ def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0):
     passes = sum(len(d['trace'])+len(d['gcr_raw_columns']) for d in (small, large))-1
     require(source_hash == digest(src.blocks[0]), 'Small inverse changed during iteration')
     return dict(direction=axis+1, inverse_sha256=source_hash, initial_relative_residual=error,
-                scale_eV=factors.tolist(), operator_passes=passes, **large,
+                scale_eV=factors.tolist(), operator_passes=passes, **extra, **large,
                 source_correction_eV=float(factors@base), source_trace=small['trace'],
                 source_gcr_raw_columns=small['gcr_raw_columns'],
                 source_half_width_eV=small['best_half_width_eV'],
@@ -291,7 +363,7 @@ def solve(op, axis, x, factors, steps, goal, check, columns, xp, gcr=0):
 def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, iterations=3,
         density_matrix=None, stream_orbitals=False,
         goal_meV=.01, source_tolerance=1.e-5, batch=16, scratch=None, velocity=None,
-        dielectric_columns=0, gcr=0, xp=np):
+        dielectric_columns=0, gcr=0, sweep=None, xp=np):
     tic = time.perf_counter()
     require(density_matrix is None or (orbital is None and contrast is None),
             'Choose orbital labels or a density matrix')
@@ -300,6 +372,7 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
             and 0 <= goal_meV < np.inf and 0 <= source_tolerance < np.inf
             and batch > 0 and dielectric_columns >= 0 and type(gcr) is int and gcr >= 0,
             'Invalid cutoff, iteration or memory parameters')
+    cuts = None if sweep is None else sweep_points(model.source_cutoff, cutoff, sweep)
     ids = list(range(len(model.stars))) if q is None else [q-1]
     require(0 <= ids[0] < len(model.stars), 'Invalid one-based irreducible point')
     target = goal_meV*.001/sum(len(model.stars[i].blocks) for i in ids)
@@ -328,7 +401,7 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
         directions = []
         total += bare
         for axis in range(len(star.blocks)):
-            row = solve(op, axis, x, scales, iterations, target, source_tolerance, dielectric_columns, xp, gcr)
+            row = solve(op, axis, x, scales, iterations, target, source_tolerance, dielectric_columns, xp, gcr, cuts)
             directions.append(row)
             half_meV += 1000*row['best_half_width_eV']
             source_half_meV += 1000*row['source_half_width_eV']
@@ -344,7 +417,10 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
     bare, old, old_lo, old_hi, lo, hi = map(float, total)
     require(np.isfinite(total).all() and old_lo <= old_hi and lo <= hi, 'Invalid total')
     change_half_meV = source_half_meV+half_meV
-    return dict(scope='Numerical residual estimate for the larger static band-cRPA dielectric at fixed spectrum',
+    extra = {}
+    if cuts is not None:
+        extra['sweep'] = combine_sweeps(cuts, blocks, bare, old_lo, old_hi)
+    return dict(**extra, scope='Numerical residual estimate for the larger static band-cRPA dielectric at fixed spectrum',
                 complete=q is None, mesh=model.mesh.tolist(), grid=list(grid), backend=xp.__name__,
                 source_sha256=model.fingerprints, weights_sha256=identity,
                 probe_sha256=digest(Path(__file__)), action_sha256=digest(Path(__file__).with_name('static_response.py')),
@@ -365,6 +441,8 @@ def main():
     parser.add_argument('output', type=Path, help='New JSON report')
     parser.add_argument('--mesh', nargs=3, type=int, required=True)
     parser.add_argument('--cutoff', required=True, type=float, help='Larger dielectric cutoff in Ry')
+    parser.add_argument('--sweep', nargs='*', type=float, metavar='RY',
+                        help='Also bound every intermediate cutoff. Optionally split the range at given points')
     parser.add_argument('--orbital', type=int, help='One-based Wannier orbital (default 1)')
     parser.add_argument('--density-matrix', type=Path, help='Hermitian coefficients in full Wannier order (.npy)')
     parser.add_argument('--stream-orbitals', action='store_true', help='Keep supercell orbitals on scratch')
@@ -393,13 +471,17 @@ def main():
               density_matrix=args.density_matrix, stream_orbitals=args.stream_orbitals,
               q=args.q, iterations=args.iterations, goal_meV=args.goal_mev, source_tolerance=args.source_tolerance,
               batch=args.batch, scratch=args.scratch, velocity=args.velocity,
-              dielectric_columns=args.dielectric_columns, gcr=args.gcr, xp=xp)
+              dielectric_columns=args.dielectric_columns, gcr=args.gcr, sweep=args.sweep, xp=xp)
     text = json.dumps(doc, indent=2, allow_nan=False)
     with args.output.open('x') as out:
         out.write(text+'\n')
     label = 'All stars' if doc['complete'] else 'Partial star contribution'
     print(label, 'saved source', doc['source_eV'], 'eV, residual interval', doc['interval_eV'], 'eV')
     print('Change between cutoffs', doc['change_eV'], 'eV')
+    if args.sweep is not None:
+        data = doc['sweep']
+        for left, right, span in zip(data['cutoffs_Ry'], data['cutoffs_Ry'][1:], data['range_change_eV']):
+            print(f'Every cutoff from {left:g} to {right:g} Ry, change from source {span} eV')
     if not doc['goal_reached']:
         print('Numerical width target missed. Report retained.', file=sys.stderr)
         return 2

@@ -35,6 +35,8 @@ runs once per irreducible point. Avoid an MPI launcher around the probe.
   optical directions at the origin.
 - `--q 2` processes one irreducible star including its symmetry partners.
   The output then has `complete=false`. It is only that star's contribution.
+- `--sweep` checks [all intermediate cutoffs](#bounding-every-intermediate-cutoff)
+  without another operator application.
 - `--iterations 0` evaluates the initial trial. Additional steps use
   the original inverse on the small sphere and the identity outside.
   The unit step can stagnate. For a convergent alternative in exact
@@ -172,6 +174,66 @@ and the stored input states. It does **not** enclose rounding error.
 The interval concerns the specified pair of finite dielectrics. It
 gives no bound for further bands, larger cutoffs, a different mesh
 or a many-body observable.
+
+## Bounding every intermediate cutoff
+
+Add `--sweep` to a probe to check **every** dielectric sphere from the
+source to the target, including cutoffs between the reported points.
+For example, starting from a 12 Ry scan, use
+
+```bash
+python3 util/probe_eps_gpu.py scan/b800 sweep.json \
+  --mesh 3 3 3 --cutoff 16 --orbital 1 --sweep 13 14 15
+```
+
+This reports point intervals at 12, 13, 14, 15 and 16 Ry and an
+interval valid throughout each intervening closed range. The interior
+list is optional and must be strictly increasing inside the two
+endpoints. A sweep with no interior list reports one uniform range.
+Use the same band cutoff, optical conventions and external grid for
+the entire comparison.
+
+A small endpoint difference alone can miss a change. For example, take
+$A=I+vv^T$ with $v=(1,-1,1)^T$ and $x=(1,1,\sqrt2)^T$. For the first
+one, two and three coordinates the screening corrections are
+$-1/2,0,-1/2$. This example has a real positive definite dielectric.
+
+Let $P$ select any intermediate sphere. The first trials $y,z$
+are supported on the source, so $PAPy=PAy$ and
+$PA^\dagger Pz=PA^\dagger z$. The real correction has the same disk
+estimate as before, using $Px,Pr,Ps$. The three quantities required
+for each column are sums over the retained rows $i$ of
+
+$$
+ \operatorname{Re}\left[\bar x_i(y_i-x_i)+\bar z_i r_i+
+             \bar s_i r_i/(2a)\right], \quad |r_i|^2,\quad |s_i|^2.
+$$
+
+Sort the added rows by squared momentum, group equal values and
+accumulate these three sums. This uses the first operator application
+only. A cutoff retains rows with squared momentum at most that value,
+using the probe's computed reciprocal lengths. Take weighted sums of
+intervals at the **same** cutoff for all arms in a direction. The
+minimum lower and maximum upper endpoints over all nested spheres in
+the range bound that direction. Adding those bounds across stars
+and directions remains valid even when their extrema occur at
+different cutoffs. The original bare term is added once.
+
+The report's `sweep` object uses `cutoffs_Ry` in increasing order.
+
+| Field | Meaning |
+| --- | --- |
+| `point_eV` | Initial residual intervals at the listed cutoffs |
+| `range_eV` | Bounds for all cutoffs between consecutive entries, including both endpoints |
+| `point_change_eV`, `range_change_eV` | Corresponding intervals minus the final source interval |
+| `blocks[].directions[].sweep` | Per-direction orders, correction bounds and cutoffs attaining the reported range limits |
+
+The endpoint iterations still refine `interval_eV`, `source_interval_eV`
+and `change_eV`. A later large-sphere trial can have nonzero entries
+outside an intermediate sphere. Its residual cannot be restricted this
+way. The sweep therefore uses step zero throughout. The numerical
+tolerance and exit code still concern the refined **endpoint change**.
+Check the ranges themselves before claiming stability between them.
 
 ## Convergence for a fixed dielectric
 

@@ -97,6 +97,74 @@ def check_forms():
     print('Rectangular wrap, nonnormal residuals and negative weights passed')
 
 
+def check_sweep(xp):
+    """Check all intermediate principal compressions of nonnormal matrices."""
+    rng = np.random.default_rng(625)
+
+    def z(*size):
+        return rng.normal(size=size)+1j*rng.normal(size=size)
+
+    for _ in range(18):
+        t = 3
+        energy = rng.permutation(np.array([0., .1, .2, .5, .5, .9, 1., 1., 1., 1.6, 2., 2.]))
+        cuts = probe.sweep_points(.2, 2., [.5, .7, .8, 1., 1.9])
+        n = len(energy)
+        u, v = z(n, n), z(n, n)
+        a = .45*np.eye(n)+u@u.conj().T+(v-v.conj().T)
+        x, y = z(n, t), z(n, 2*t)
+        y[energy > cuts[0]] = 0.
+        f = rng.uniform(.25, 2., t)
+        out = np.hstack((a@y[:, :t], a.conj().T@y[:, t:]))
+        m = probe.sweep_block(cuts, energy, xp.asarray(x), xp.asarray(y), xp.asarray(out), .45, f, xp)
+        assert m['orders'] == [3, 5, 5, 5, 9, 10, 12] and m['distinct_orders'] == 6
+
+        def trial(cut):
+            sel = energy <= cut
+            stats, _ = probe.forms(x[sel], y[sel], out[sel], .45, np)
+            ends = (stats[0]@f)+np.array([-1., 1.])*(stats[1]@f)
+            delta = np.linalg.solve(a[sel][:, sel], x[sel])-x[sel]
+            exact = np.sum(x[sel].conj()*delta, axis=0).real@f
+            assert ends[0]-1.e-11 <= exact <= ends[1]+1.e-11
+            return ends
+
+        np.testing.assert_allclose([trial(c) for c in cuts], m['point_correction_eV'], rtol=2.e-13, atol=1.e-11)
+        for i, (left, right) in enumerate(zip(cuts, cuts[1:])):
+            values = np.stack([trial(c) for c in np.r_[left, energy[(energy > left) & (energy <= right)]]])
+            lo, hi = m['range_correction_eV'][i]
+            np.testing.assert_allclose([lo, hi], [values[:, 0].min(), values[:, 1].max()], atol=1.e-11)
+            c, d = m['range_extrema_Ry'][i]
+            assert left <= c <= right and left <= d <= right
+            np.testing.assert_allclose([trial(c)[0], trial(d)[1]], [lo, hi], atol=1.e-11)
+
+    # Real positive dielectric, identical endpoint corrections, a large change in between.
+    x = np.array([[1.], [1.], [np.sqrt(2.)]])
+    v = np.array([1., -1., 1.])
+    a = np.eye(3)+np.outer(v, v)
+    y = np.array([[.5, .5], [0., 0.], [0., 0.]])
+    m = probe.sweep_block(probe.sweep_points(1., 3., []), np.arange(1., 4.),
+                          xp.asarray(x), xp.asarray(y), xp.asarray(a@y), 1., np.ones(1), xp)
+    values = [float((x[:i].T@(np.linalg.solve(a[:i, :i], x[:i])-x[:i])).item()) for i in (1, 2, 3)]
+    np.testing.assert_allclose(values, [-.5, 0., -.5], atol=1.e-15)
+    assert m['range_extrema_Ry'][0][1] == 2. and m['range_correction_eV'][0][1] >= 0.
+    fixed = probe.sweep_block(probe.sweep_points(1., 2., []), np.array([1.]), xp.asarray(x[:1]),
+                              xp.asarray(y[:1]), xp.asarray((a@y)[:1]), 1., np.ones(1), xp)
+    assert fixed['orders'] == [1, 1] and fixed['range_correction_eV'] == [[-.5, -.5]]
+    for args in [(1., 1., []), (1., 2., [1.]), (1., 2., [1.8, 1.2]), (1., 2., [np.nan])]:
+        try:
+            probe.sweep_points(*args)
+        except ValueError:
+            continue
+        raise AssertionError('Accepted malformed sweep')
+    try:
+        probe.sweep_block(np.array([1., 3.]), np.arange(1., 4.), xp.asarray(x),
+                          xp.asarray(y+.01), xp.asarray(a@y), 1., np.ones(1), xp)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('Accepted trials outside the source sphere')
+    print('All intermediate cutoff intervals passed, including equal endpoints and an interior maximum')
+
+
 def check_gcr(xp):
     """Deliberately divergent unit steps and a singular preconditioner."""
     rng = np.random.default_rng(72638)
@@ -152,9 +220,10 @@ def check_gcr(xp):
           f'{calls} raw corrections, unit step growth {growth:.6g}', flush=True)
 
 
-def dense_check(small, large, program, xp, panels):
+def dense_check(small, large, interior, program, xp, panels):
     mesh = [3]*3
     a, b = [w4.run(root, mesh, selection='1-2', xp=np) for root in (small, large)]
+    m = w4.run(interior, mesh, selection='1-2', xp=np)
     for contrast, restart in ((None, 0), (2, 0), (2, 3)):
         def form(y):
             if contrast is None:
@@ -163,13 +232,24 @@ def dense_check(small, large, program, xp, panels):
 
         cols = panels if contrast else 0
         doc = probe.run(small, mesh, 2.71, program, contrast=contrast, iterations=3, goal_meV=1.e-7,
-                        source_tolerance=1.e-8, dielectric_columns=cols, batch=3, gcr=restart, xp=xp)
+                        source_tolerance=1.e-8, dielectric_columns=cols, batch=3, gcr=restart, sweep=[2.19], xp=xp)
         for block in doc['blocks']:
             for row in block['directions']:
                 steps = [v['step'] for v in row['trace']]
                 assert steps[0] == 0 and steps[-1] <= 3 and steps == sorted(set(steps))
                 assert len(row['gcr_raw_columns']) == (steps[-1] if restart else 0)
         old, target = form(a['W']), form(b['W'])
+        mid = form(m['W'])
+        sweep = doc['sweep']
+        assert sweep['cutoffs_Ry'] == [1.64, 2.19, 2.71]
+        for j, value in enumerate([old, mid, target]):
+            left, right = sweep['point_eV'][j]
+            assert left-1.e-11 <= value <= right+1.e-11
+            for k in {max(0, j-1), min(j, 1)}:
+                left, right = sweep['range_change_eV'][k]
+                assert left-1.e-11 <= value-old <= right+1.e-11
+            if j == 1:
+                assert right-left > 0.
         old_lo, old_hi = doc['source_interval_eV']
         d_lo, d_hi = doc['change_eV']
         assert old_lo-1.e-12 <= old <= old_hi+1.e-12
@@ -285,6 +365,7 @@ def main():
     else:
         xp = np
     check_forms()
+    check_sweep(xp)
     check_gcr(xp)
     for key in list(os.environ):
         if key.startswith('RESPACK_'):
@@ -310,7 +391,9 @@ def main():
                  shlex.split(args.launcher), base/'low', [8, 10])
         scan.run(states, inp, args.program, shlex.split(args.launcher), base/'high', [10])
         low = base/'low/b10'
-        dense_check(low, base/'high/b10', helper, xp, 3)
+        scan.run(states, inp.replace('2.71', '2.19'), args.program,
+                 shlex.split(args.launcher), base/'interior', [10])
+        dense_check(low, base/'high/b10', base/'interior/b10', helper, xp, 3)
         check_refinement(low, helper, xp)
         check_density(low, base/'high/b10', helper, base, xp)
         # Expected refusals. The source files are private to this temporary directory.
