@@ -18,6 +18,11 @@ program qe_nc_beta
   use uspp_init,       only: init_us_2
   use wvfct,           only: current_k
   use control_flags,   only: gamma_only
+  use becmod,          only: becp, allocate_bec_type, deallocate_bec_type
+  use fft_base,        only: dfftp, dffts
+  use scf,             only: vrs, vltot, v, kedtau
+  use gvecs,           only: doublegrid
+  use wvfct,           only: npwx, g2kin
   use xc_lib,          only: xclib_dft_is
   use ldaU,            only: lda_plus_u
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
@@ -28,10 +33,17 @@ program qe_nc_beta
   integer :: ik, k, i, j, m, ng, na, kg, ks, ns, u, t, axis, spacing, nc, status, lim(3)
   integer, allocatable :: perm(:), loc(:,:,:), g(:,:), first(:)
   complex(dp), allocatable :: phase(:,:), z(:,:), dz(:,:), fine(:,:)
-  logical :: need
+  logical :: need, export_h
+  integer, parameter :: ncheck=4
   character(64) :: path
 
-  if (command_argument_count()/=2) error stop 'usage: qe_nc_beta PREFIX OUTDIR'
+  if (command_argument_count()<2 .or. command_argument_count()>3) &
+       error stop 'usage: qe_nc_beta PREFIX OUTDIR [--hamiltonian]'
+  export_h=command_argument_count()==3
+  if (export_h) then
+     call get_command_argument(3,path,status=status)
+     if (status/=0 .or. path/='--hamiltonian') error stop 'expected --hamiltonian'
+  endif
   call get_command_argument(1,prefix,status=status)
   if (status/=0 .or. len_trim(prefix)==0) error stop 'invalid QE prefix'
   call get_command_argument(2,tmp_dir,status=status)
@@ -61,6 +73,7 @@ program qe_nc_beta
   read(ks,*) ns
   if (ns<1 .or. ns>nks) error stop 'wrong point count'
 
+  if (export_h) call local_potential
   nc=sum(nh(1:ntyp))
   allocate(first(ntyp),positions(3,nat))
   first=0
@@ -119,6 +132,7 @@ program qe_nc_beta
      dk=0._dp
      call stripped(dk,z)
      call check_atoms(z)
+     if (export_h) call operator_check
      write(u) k,ng,nc,frac,g,defect,z
      do axis=1,3
         do spacing=1,2
@@ -142,10 +156,57 @@ program qe_nc_beta
   enddo
   close(ks)
   close(kg)
+  if (export_h) call deallocate_bec_type(becp)
   call environment_end('QE_NC_BETA')
   call stop_pp()
 
 contains
+  subroutine local_potential
+    ! Write the actual unpadded scalar FFT grid, with x changing fastest.
+    integer :: dim(3), iy, iz, offset, f
+    dim=[dffts%nr1,dffts%nr2,dffts%nr3]
+    if (doublegrid .or. dfftp%nnr/=dffts%nnr) error stop 'need a common charge and wave FFT grid'
+    if (dffts%nr1x*dffts%nr2x*dffts%nr3x>dffts%nnr) error stop 'unsupported distributed FFT layout'
+    call set_vrs(vrs,vltot,v%of_r,kedtau,v%kin_r,dfftp%nnr,nspin,doublegrid)
+    call allocate_bec_type(nkb,ncheck,becp)
+    open(newunit=f,file='potential.bin',form='unformatted',access='stream',status='new')
+    write(f) 'QEHL',1,dim,ns,cell
+    do iz=0,dim(3)-1
+       do iy=0,dim(2)-1
+          offset=dffts%nr1x*(iy+dffts%nr2x*iz)
+          write(f) vrs(offset+1:offset+dim(1),1)
+       enddo
+    enddo
+    close(f)
+  end subroutine
+
+  subroutine operator_check
+    ! vkb still holds the unshifted QE projectors. Check full actions,
+    ! including the FFT grid convention, independently of dat.wfn.
+    integer :: l, b, f
+    real(dp) :: angle
+    complex(dp), allocatable :: x(:,:), y(:,:)
+    character(64) :: filename
+    xk(:,ik)=matmul(bg,frac)
+    call g2_kin(ik)
+    allocate(x(npwx,ncheck),y(npwx,ncheck))
+    x=(0._dp,0._dp)
+    x(minloc(g2kin(1:ng),dim=1),1)=1._dp
+    x(maxloc(g2kin(1:ng),dim=1),2)=1._dp
+    do b=3,ncheck
+       do l=1,ng
+          angle=modulo(real(l,dp)*sqrt(real(2*b+1,dp)),twopi)
+          x(l,b)=cmplx(cos(angle),sin(angle),dp)/(1._dp+g2kin(l))**(b-3)
+       enddo
+       x(1:ng,b)=x(1:ng,b)/sqrt(sum(abs(x(1:ng,b))**2))
+    enddo
+    call h_psi(npwx,ng,ncheck,x,y)
+    write(filename,'("action",i0,".bin")') k
+    open(newunit=f,file=trim(filename),form='unformatted',access='stream',status='new')
+    write(f) k,ng,ncheck,frac,g,g2kin(perm),x(perm,:),y(perm,:)
+    close(f)
+  end subroutine
+
   subroutine unphase(atom,p)
     integer, intent(in) :: atom
     complex(dp), intent(out) :: p(ng)

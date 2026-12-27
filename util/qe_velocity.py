@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Build a scalar velocity table from QE norm-conserving projectors."""
 import argparse
+import hashlib
 from dataclasses import dataclass
 import json
 from math import prod
@@ -135,20 +136,24 @@ def couple(u, groups, xp):
     return result
 
 
-def elements(x, g, frac, rec, data, a, initial, final_batch, projector_batch, xp):
+def elements(x, g, frac, rec, data, a, initial, final_batch, projector_batch, xp, old=None):
     n = len(x)
     out = np.empty((2, initial, n, 3), dtype='<c16')
     delta = xp.zeros(3)
     shifted = xp.asarray(g+frac)
     axes = xp.asarray(g@rec)
-    for start in range(0, n, final_batch):
-        s = slice(start, min(start+final_batch, n))
+    prev = 0 if old is None else old.shape[2]
+    # The initial states are needed on both legs. Skip all intermediate
+    # final states covered by a previous table.
+    panels = [slice(0, initial)] if prev else []
+    panels.extend(slice(i, min(i+final_batch, n)) for i in range(prev, n, final_batch))
+    for s in panels:
         block = xp.asarray(np.ascontiguousarray(x[s]))
         norm = xp.sum(xp.abs(block)**2, axis=1)
         require(float(xp.max(xp.abs(norm-1))) < 1.e-7, 'Expected normalized scalar NC wave functions')
         b = overlaps(block, shifted, data, a, projector_batch, xp)
         du = couple(b[0], a.groups, xp)
-        if not start:
+        if not s.start:
             occ = block[:initial].copy()
             init_d = du[:initial].copy()
             init_v = b[1:, :initial].copy()
@@ -163,15 +168,53 @@ def elements(x, g, frac, rec, data, a, initial, final_batch, projector_batch, xp
             out[1, :, s, axis] = host(xp, (4*result[0]-result[1])/3)
             del v, p, result
         del du, b, block
+    overlap = 0.
+    if old is not None:
+        overlap = float(np.max(abs(old[:, :, :initial]-out[:, :, :initial])))
+        require(overlap < 1.e-10, 'Changed initial block of velocity table')
+        out[:, :, :prev] = old
     occ_block = out[:, :, :initial]
     err = np.max(abs(occ_block-occ_block.swapaxes(1, 2).conj()))
     step = host(xp, delta)
     require(np.isfinite(out).all() and err < 1.e-10 and np.max(step) < 1.e-4,
             f'Invalid velocities, Hermiticity defect {err}, step changes {step}')
-    return out, dict(max_antihermitian=float(err), step_doubling_error=step.tolist(),
+    return out, dict(parent_overlap_error=overlap, max_antihermitian=float(err), step_doubling_error=step.tolist(),
                      max_abs=[float(np.max(abs(y))) for y in out])
 
-def run(root, projectors, output, mesh, initial, *, bands=None, final_batch=1024, projector_batch=128, xp=np):
+
+def existing(folder, source, wave, sizes, extent, levels, initial, n, order, rot):
+    """Reuse only a byte-verified prefix made from the same atomic factors and states."""
+    meta, table = folder/'velocity.json', folder/'velocity.bin'
+    info = json.loads(meta.read_text())
+    prev = info['bands']
+    nk = len(sizes)
+    require(0 < initial == info['initial'] <= prev < n and info['points'] == nk and
+            info['full'] == len(order) and info['script_sha256'] == digest(Path(__file__)),
+            'Incompatible parent velocity table')
+    old = info['input_sha256']
+    sig = source['states'].copy()
+    sig['wave_prefix'] = wave_hash(wave/'dat.wfn', sizes, extent, prev)
+    sig['dat.eigenvalue'] = old['states']['dat.eigenvalue']
+    require(sig == old['states'] and old['projectors'] == source['projectors']
+            and energy_hash(levels, nk, prev) == info['energy_prefix_sha256'],
+            'Changed orbitals, eigenvalues or projector input')
+    with table.open('rb') as f:
+        require(f.read(20) == struct.pack('<5i', 1, prev, initial, nk, len(order))
+                and f.read(order.nbytes) == order.tobytes() and f.read(rot.nbytes) == rot.tobytes(),
+                'Inconsistent previous star map')
+    sha = velocity_hash(table, nk, prev)
+    require(sha == info['velocity_sha256'], 'Changed parent table')
+    array = np.memmap(table, '<c16', 'r', offset=20+80*len(order), shape=(nk, 2, initial, prev, 3))
+    return array, info['checks'], dict(bands=prev, velocity_sha256=sha, metadata_sha256=digest(meta))
+
+
+def energy_hash(levels, nk, n):
+    energy = levels[1:].reshape(nk, -1)[:, :n]
+    return hashlib.sha256(energy.astype('<f8', copy=False).tobytes()).hexdigest()
+
+
+def run(root, projectors, output, mesh, initial, *, bands=None, final_batch=1024, projector_batch=128,
+        extend=None, xp=np):
     tic = perf_counter()
     mesh = np.asarray(mesh)
     require(mesh.shape == (3,) and np.issubdtype(mesh.dtype, np.integer) and mesh.min() > 0
@@ -206,6 +249,10 @@ def run(root, projectors, output, mesh, initial, *, bands=None, final_batch=1024
                 backend=xp.__name__, precision='complex128', step_inverse_bohr=a.step,
                 final_batch=final_batch, projector_batch=projector_batch, input_sha256=source,
                 script_sha256=digest(Path(__file__)), checks=[])
+    info['energy_prefix_sha256'] = energy_hash(levels, len(q), n)
+    if extend is not None:
+        prior, history, parent = existing(extend, source, wave, sizes, extent, levels, initial, n, order, rot)
+        info['parent'] = parent
     output.mkdir()
     temp = output/'velocity.bin.partial'
     with temp.open('xb') as f:
@@ -215,12 +262,21 @@ def run(root, projectors, output, mesh, initial, *, bands=None, final_batch=1024
         for k, (g, c) in enumerate(wave_rows(wave, sizes, extent, n), 1):
             frac = q[k-1]
             data, defect = factors(projectors/f'beta{k}.bin', k, frac, g, a.compact)
-            out, checks = elements(c, g, frac, rec, data, a, initial, final_batch, projector_batch, xp)
+            previous = None if extend is None else prior[k-1]
+            out, checks = elements(c, g, frac, rec, data, a, initial, final_batch, projector_batch, xp, previous)
+            if extend is not None:
+                key = 'step_doubling_error'
+                merged = np.maximum(checks[key], history[k-1][key])
+                require(merged.shape == (3,) and np.max(merged) < 1.e-4, 'Invalid parent step check')
+                checks[key] = merged.tolist()
             info['checks'].append(dict(k=k, projector_error=defect, **checks))
             out.tofile(f)
             del data, out
     require(source == inputs(), 'Inputs changed while computing velocities')
     info['velocity_sha256'] = velocity_hash(temp, len(q), n)
+    if extend is not None:
+        require(velocity_hash(temp, len(q), parent['bands']) == parent['velocity_sha256'] and
+                digest(extend/'velocity.json') == parent['metadata_sha256'], 'Changed velocity prefix')
     info['elapsed_s'] = perf_counter()-tic
     (output/'velocity.json').write_text(json.dumps(info, indent=2, allow_nan=False)+'\n')
     temp.rename(output/'velocity.bin')
@@ -237,6 +293,7 @@ def main():
     parser.add_argument('--bands', type=int, help='final band prefix, default all')
     parser.add_argument('--final-batch', type=int, default=1024, help='at least --initial')
     parser.add_argument('--projector-batch', type=int, default=128)
+    parser.add_argument('--extend', type=Path, help='reuse final bands from an earlier velocity directory')
     parser.add_argument('--cupy', action='store_true', help='use GPU arrays')
     args = vars(parser.parse_args())
     if args.pop('cupy'):

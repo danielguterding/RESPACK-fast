@@ -8,6 +8,10 @@ transitions. The script works with the CPU, CUDA and HIP builds on
 disabled. For a conditional bound on the values between completed
 points use [the two-inverse test](#bounding-every-intermediate-band-count).
 
+For a spectrum that is too short, you can [add empty bands at fixed
+QE potential](README-qe-extend.md) and continue this scan with the
+checked prefix. This is optional and restricted to scalar NC inputs.
+
 ## Example
 
 Start from an existing directory `model` with `dir-wfn` and `dir-wan`

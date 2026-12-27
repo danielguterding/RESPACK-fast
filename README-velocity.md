@@ -98,7 +98,11 @@ wave functions. `--projector-batch` (default 128) limits the number
 of atomic projectors expanded simultaneously. One **k** point of the
 output table is held in host memory. Reuse the compact files for more
 bands only if the Hamiltonian, points and ordered plane-wave lists are
-unchanged. Always regenerate the velocity table for new eigenvectors.
+unchanged. For [more bands at fixed potential](README-qe-extend.md) use
+`--extend OLD_DIRECTORY` to preserve a verified prefix. It requires the
+same initial bands, script, star and projector tables and identical
+orbitals and energies through the old final band. For different
+eigenvectors in that range regenerate the full table.
 
 The exporter checks the cell and matches every ordered **G** vector
 to the QE basis. It stores one unphased projector per species and

@@ -19,7 +19,9 @@ with the probe. To check several densities together, use the [matrix probe for a
 real mixtures](README-probe-eps.md#several-densities-and-all-their-cross-terms).
 For increasing band limits,
 [reuse the static band sum](README-band-scan.md) and compute just the
-additional transitions. To bound how far later bands can reverse a
+additional transitions. To [generate more empty states](README-qe-extend.md)
+at fixed potential use the optional norm-conserving QE solver.
+To bound how far later bands can reverse a
 measured decrease, [check passivity](README-w4-gpu.md#can-more-bands-undo-a-decrease)
 on the final inverse. For [small Fermi-level changes](README-band-scan.md#changing-the-fermi-level),
 update only transitions touching partially occupied bands. The
