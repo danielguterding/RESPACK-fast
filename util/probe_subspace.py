@@ -233,7 +233,7 @@ def interval(c, e):
 def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.01, source_tolerance=1.e-5,
         batch=16, field_batch=1, final_batch=0, gemm_batch=0, scratch=None, velocity=None, stream_orbitals=False,
         dielectric_columns=0, gcr=3, xp=np, tail_edge_ry=None, tail_audit=None, tail_qe=None, tail_steps=0, tail_variance=False,
-        all_products=False, extend_density=False, operator_spec=None, tail_geometry=False):
+        all_products=False, extend_density=False, operator_spec=None, tail_geometry=False, tail_batch=0, tail_single=False):
     tic = time.perf_counter()
     model = Model(root, mesh, velocity, operator_spec=operator_spec)
     support = None
@@ -259,9 +259,11 @@ def run(root, mesh, cutoff, program, basis, *, q=None, iterations=3, goal_meV=.0
     tail = None
     if tail_edge_ry is not None or tail_audit is not None:
         from band_tail_matrix import MatrixTail
-        tail = MatrixTail(model, ids, tail_edge_ry, tail_audit, tail_qe, tail_steps, tail_variance, tail_geometry)
+        tail = MatrixTail(model, ids, tail_edge_ry, tail_audit, tail_qe, tail_steps, tail_variance, tail_geometry,
+                        batch=tail_batch, single=tail_single)
     else:
-        require(tail_qe is None and not tail_steps and not tail_variance and not tail_geometry,
+        require(tail_qe is None and not tail_steps and not tail_variance and not tail_geometry
+                and not tail_batch and not tail_single,
                 'Use tail options with --tail-edge-ry or --tail-audit')
     target = goal_meV*.001/sum(len(model.stars[i].blocks) for i in ids)
     layout, offsets = None, {}
@@ -366,6 +368,10 @@ def main():
                       help='Use qe_band_count.py point folders to verify energy floors')
     parser.add_argument('--tail-steps', type=int, default=0,
                         help='Use N trial steps for a shifted QE inverse moment, requires --tail-audit')
+    parser.add_argument('--tail-batch', type=int, default=0,
+                        help='Source rows per shifted solve or residual, 0 uses --batch. FFTs stay tiled.')
+    parser.add_argument('--tail-single', action='store_true',
+                        help='Use complex64 for the CG proposals only, recheck every residual in complex128')
     parser.add_argument('--tail-variance', action='store_true',
                         help='Reuse shifted residuals at each quadrature node, requires --tail-steps')
     parser.add_argument('--tail-geometry', action='store_true',

@@ -184,11 +184,17 @@ class Vertex:
 class BandTail:
     """Conditional upper and lower bounds for the larger-sphere contraction."""
 
-    def __init__(self, model, ids, edge, audit, projectors, steps=0, variance=False, geometry=False):
+    def __init__(self, model, ids, edge, audit, projectors, steps=0, variance=False, geometry=False, *,
+                 batch=0, single=False):
         require(type(steps) is int and steps >= 0 and (not steps or audit is not None),
                 'Shifted solves require positive --tail-steps and --tail-audit')
         require(isinstance(variance, bool) and (not variance or steps > 0),
                 'Use --tail-variance with positive --tail-steps')
+        require(type(batch) is int and batch >= 0 and isinstance(single, bool)
+                and (steps or not (single or batch)),
+                'Use --tail-batch or --tail-single with positive --tail-steps')
+        self.batch = batch
+        self.single = single
         self.variance = variance
         self.steps = steps
         require((edge is None) != (audit is None), 'Use a single source of complement energies')
@@ -347,6 +353,10 @@ class BandTail:
             extra['moment_sha256'] = digest(Path(__file__).with_name('band_moment.py'))
         if self.steps:
             scope = 'Numerical, fixed frames and response. Eigenstates of compressed QE with exact static weights.'
+            if self.batch:
+                extra['tail_batch'] = self.batch
+            if self.single:
+                extra['tail_single'] = True
             if self.variance:
                 extra['tail_variance'] = True
         return dict(**extra, scope=scope, tail_steps=self.steps,

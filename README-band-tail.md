@@ -276,12 +276,44 @@ The [optional calculation](util/band_moment.py) applies the QE
 Hamiltonian on one representative at a time. It keeps both the
 retained band frame or a panel of it and the nonlocal projector
 matrix. The additional trial and residual storage grows with
-`field_batch` and `batch`. Start with one field and a small FFT batch.
+`--field-batch`, `--batch` and the optional `--tail-batch`. Start with one field and a small FFT batch.
 These steps are independent of the GCR iterations for the dielectric.
 A trial that stalls or encounters nonpositive curvature is still
 tested with a fresh residual. For every initial band and field the
 program keeps the cheaper of the two diameter bounds, so the result
 cannot be worse than projection alone in exact arithmetic.
+
+### Choosing the trial precision and batch size
+
+Both probes accept the following options with a positive `--tail-steps`.
+For example, try `--batch 8 --tail-batch 64 --tail-steps 8 --tail-single`
+on one charge field with an audited QE export.
+
+* `--tail-batch` controls the number of source rows per Hamiltonian
+  application for CG and for the final residual. A value of zero
+  (the default) uses `--batch`. The two nonlocal projector matrix
+  products use the whole tile. Local-potential FFTs still use at
+  most `--batch` rows. With 292 rows, widening this tile from 8 to
+  64 changes 37 projector pairs to 5 per application. Iteration
+  counts, individual wavefunction FFTs and the number of rows
+  tested stay the same. The separate `--gemm-batch` controls the
+  dielectric operator.
+* `--tail-single` generates CG trials in single precision. Each
+  source is normalized in double precision before casting, with a
+  zero column left at zero. The trial is rescaled in double
+  precision. The retained-space projection, leakage allowance,
+  **fresh residual with the audited double-precision Hamiltonian**
+  and all subsequent bounds use double precision. This also applies
+  to the velocity solve at the optical point. The proof uses the
+  measured residual for an arbitrary trial, so no accuracy claim
+  about the single-precision iterations is required. This is still
+  a numerical check with ordinary floating-point arithmetic.
+* Budget extra memory for the wider trial vectors. Single precision
+  keeps an additional projector array of approximately
+  $8\,n_{\rm projector} n_{\rm pw}$ bytes and a float copy of the
+  potential. Compare timings and interval widths on the same input
+  before choosing the options for a larger run. The report records
+  nondefault choices under `band_tail`.
 
 ### Why a single shifted form suffices
 
@@ -447,9 +479,14 @@ field bounds and the optimized coefficient matrices. The finite
 estimate may come from an earlier step. The tail uses the last
 target trials.
 
-The additional projection workspace scales with `batch` times
-the basis dimension times the number of final plane waves.
-The FFTs still use `field-batch`. The shifted calculation needs
+The additional projection workspace scales with the initial-state
+batch times the basis dimension times the number of final plane waves.
+By default the initial-state batch is `--batch`. With a positive
+`--tail-batch B` and basis dimension $d$, the matrix calculation
+groups $\max(1,\lfloor B/d\rfloor)$ initial states to keep all $d$
+columns together. Local FFTs in the shifted solve use `--batch`.
+The product transforms continue to respect `--field-batch`.
+The shifted calculation needs
 additional arrays of this size for the trial and residual. Use a
 small initial-state batch to limit memory. With a nonzero
 `--final-batch` the projection streams the final frame once per

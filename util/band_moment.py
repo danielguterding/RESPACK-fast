@@ -107,6 +107,7 @@ def proposal(source, action, inverse_diagonal, steps, xp):
     """Independent preconditioned CG proposals, without any large occupied projection."""
     y = xp.zeros_like(source)
     r = source.copy()
+    inverse_diagonal = inverse_diagonal.astype(source.real.dtype, copy=False)
     p = r*inverse_diagonal
     w = inner(p, r, xp)
     active = w > 0.
@@ -115,13 +116,15 @@ def proposal(source, action, inverse_diagonal, steps, xp):
         h = action(p)
         den = inner(p, h, xp)
         active &= (den > 1.e-10*w) & (w > threshold)
-        alpha = xp.where(active, w, 0.)/xp.where(active, den, 1.)
+        alpha = (xp.where(active, w, 0.)/xp.where(active, den, 1.)).astype(w.dtype, copy=False)
         y += alpha[:, None]*p
         r -= alpha[:, None]*h
         new = r*inverse_diagonal
         fresh = inner(new, r, xp)
-        beta = xp.where(active, fresh, 0.)/xp.where(active, w, 1.)
-        p = xp.where(active[:, None], new+beta[:, None]*p, 0.)
+        beta = (xp.where(active, fresh, 0.)/xp.where(active, w, 1.)).astype(w.dtype, copy=False)
+        # Keep the recurrence in the requested precision even on backends
+        # where a scalar fallback in where() promotes the result.
+        p = xp.where(active[:, None], new+beta[:, None]*p, 0.).astype(source.dtype, copy=False)
         w = fresh
     return y
 
@@ -152,11 +155,40 @@ class Shifted:
                 'QE projector bytes differ from the point audit, use the same backend')
         self.op.validate(data)
         self.xp = xp
-        self.batch = batch
+        # The nonlocal projector GEMMs may use wider panels than the FFTs.
+        # Keep the audited operator unchanged even for single precision trials.
+        self.batch = tail.batch or batch
+        self.single = tail.single
+        self.trial_op = Hamiltonian(data, local, xp, batch, single=True) if tail.single else self.op
         self.steps = tail.steps
         self.variance = tail.variance
         self.gram = float(GRAM)
         self.coupling = .5*rec['radius_ticks']/SCALE*np.sqrt(model.n/(1-self.gram))
+
+    def propose_tile(self, source, e, lower, sign):
+        """Generate trial columns. Never return single-precision input to the audit."""
+        xp, op = self.xp, self.trial_op
+        if self.single:
+            # Normalize each right hand side before rounding to complex64.
+            # A zero column stays zero without a division by zero.
+            scales = norm(source, xp)
+            scales = xp.where(scales > 0., scales, 1.)[:, None]
+            source = (source/scales).astype(xp.complex64)
+            e = e.astype(xp.float32)
+            lower = lower.astype(xp.float32)
+        diag = 1./(.5*op.t[None, :]+xp.maximum(.125, .5*lower[:, None]))
+
+        def action(x):
+            out = op(x if sign == 1 else x.conj())
+            if sign == -1:
+                out = out.conj()
+            return .5*out-e[:, None]*x
+
+        trial = proposal(source, action, diag, self.steps, xp)
+        if self.single:
+            require(trial.dtype == xp.complex64, 'Expected single precision trial')
+            trial = trial.astype(xp.complex128)*scales
+        return trial
 
     def solve(self, src, e, lower, sign, step, resident, *, matrix=False, variance=False):
         """Apply a proposal filter and remeasure the equation in complex128.
@@ -167,7 +199,9 @@ class Shifted:
         """
         xp = self.xp
         m = len(src)
-        require(lower.shape == e.shape == (m,) and bool((lower > 0).all()), 'Bad shifted edge')
+        require(lower.shape == e.shape == (m,) and bool((lower > 0).all()) and sign in (-1, 1)
+                and src.dtype == xp.complex128 and lower.dtype == e.dtype == xp.float64,
+                'Bad shifted edge or residual precision')
         y = xp.empty_like(src)
         leak = xp.empty(m, dtype=xp.float64)
         upper, delta = xp.empty_like(leak), xp.empty_like(leak)
@@ -184,8 +218,7 @@ class Shifted:
         # Positive curvature is not needed for validity of the final test.
         for start in range(0, m, self.batch):
             sl = slice(start, min(m, start+self.batch))
-            diag = 1./(.5*self.op.t[None, :]+xp.maximum(.125, .5*lower[sl, None]))
-            y[sl] = proposal(src[sl], lambda p: action(p, sl), diag, self.steps, xp)
+            y[sl] = self.propose_tile(src[sl], e[sl], lower[sl], sign)
             leak[sl] = self.gram*norm(y[sl], xp)
         # One application of I-ZZ*. All panels use the *original* proposal.
         # This gives the leak bound even for a nonorthogonal stored frame.

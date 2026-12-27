@@ -381,7 +381,7 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
         goal_meV=.01, source_tolerance=1.e-5, batch=16, field_batch=1, final_batch=0, gemm_batch=0, scratch=None, velocity=None,
         dielectric_columns=0, gcr=0, sweep=None, all_products=False, extend_density=False, xp=np,
         tail_edge_ry=None, tail_audit=None, tail_qe=None, tail_steps=0, tail_variance=False,
-        operator_spec=None, tail_geometry=False):
+        operator_spec=None, tail_geometry=False, tail_batch=0, tail_single=False):
     tic = time.perf_counter()
     require(density_matrix is None or (orbital is None and contrast is None),
             'Choose orbital labels or a density matrix')
@@ -407,9 +407,11 @@ def run(root, mesh, cutoff, program, *, orbital=None, contrast=None, q=None, ite
     tail = None
     if tail_edge_ry is not None or tail_audit is not None:
         from band_tail import BandTail
-        tail = BandTail(model, ids, tail_edge_ry, tail_audit, tail_qe, tail_steps, tail_variance, tail_geometry)
+        tail = BandTail(model, ids, tail_edge_ry, tail_audit, tail_qe, tail_steps, tail_variance, tail_geometry,
+                        batch=tail_batch, single=tail_single)
     else:
-        require(tail_qe is None and not tail_steps and not tail_variance and not tail_geometry,
+        require(tail_qe is None and not tail_steps and not tail_variance and not tail_geometry
+                and not tail_batch and not tail_single,
                 'Use tail options with --tail-edge-ry or --tail-audit')
     target = goal_meV*.001/sum(len(model.stars[i].blocks) for i in ids)
     if support is None:
@@ -529,6 +531,10 @@ def main():
                       help='Use qe_band_count.py point folders to verify energy floors')
     parser.add_argument('--tail-steps', type=int, default=0,
                         help='Use N trial steps for a shifted QE inverse moment, requires --tail-audit')
+    parser.add_argument('--tail-batch', type=int, default=0,
+                        help='Source rows per shifted solve or residual, 0 uses --batch. FFTs stay tiled.')
+    parser.add_argument('--tail-single', action='store_true',
+                        help='Use complex64 for the CG proposals only, recheck every residual in complex128')
     parser.add_argument('--tail-variance', action='store_true',
                         help='Reuse shifted residuals at each quadrature node, requires --tail-steps')
     parser.add_argument('--tail-geometry', action='store_true',
@@ -554,7 +560,8 @@ def main():
               dielectric_columns=args.dielectric_columns, gcr=args.gcr, sweep=args.sweep,
               all_products=args.all_products, extend_density=args.extend_density, xp=xp,
               tail_edge_ry=args.tail_edge_ry, tail_audit=args.tail_audit, tail_qe=args.tail_qe,
-              tail_steps=args.tail_steps, tail_variance=args.tail_variance, tail_geometry=args.tail_geometry)
+              tail_steps=args.tail_steps, tail_variance=args.tail_variance, tail_geometry=args.tail_geometry,
+              tail_batch=args.tail_batch, tail_single=args.tail_single)
     text = json.dumps(doc, indent=2, allow_nan=False)
     with args.output.open('x') as out:
         out.write(text+'\n')

@@ -167,12 +167,14 @@ class MatrixTail(BandTail):
         fields = .5*xp.hstack((yz[:, :n]+yz[:, n:], yz[:, :n]-yz[:, n:]))
         pot = normalized_fft(fields.T*xp.asarray(op.invg), op.idx, op.shape, xp)
         total = xp.zeros((2, d, d), dtype=xp.float64)
+        # Always keep a complete density basis for every initial state.
+        tile = max(1, self.batch//d) if self.batch else op.batch
         for v in self.vertices(op, axis):
             for col in range(0, 2*n, d):
                 take = slice(col, col+d)
                 amps = None if v.velocity is None else fields[op.zero, take]
-                for start in range(0, m.occ, op.batch):
-                    size = min(op.batch, m.occ-start)
+                for start in range(0, m.occ, tile):
+                    size = min(tile, m.occ-start)
                     sl = slice(start, start+size)
                     body = v.body(pot[take], start, size)
                     head = None if amps is None else amps[:, None, None]*v.velocity[None, sl]

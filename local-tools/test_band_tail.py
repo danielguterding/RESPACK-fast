@@ -365,6 +365,62 @@ def matrix_scan(src, helper, folder, xp):
     print('SYNTHETIC_MATRIX', t['change']['unit_mixture_range_eV'])
 
 
+def proposal_precision(root, xp):
+    """Check both projections against the dense complementary Hamiltonian."""
+    from types import SimpleNamespace
+    from band_moment import Shifted
+    from qe_band_count import Source, check
+    from test_qe_extend_bands import fixture as operator_fixture
+    from static_response import device_rows
+
+    folder, _, matrices, _ = operator_fixture(root)
+    src = Source(root, folder)
+    k = 1
+    _, states = src.states(k)
+    evidence = check(src, root/'audit', k, 2., clip=5., lift=2.625, batch=3, xp=xp, log=False)
+    record = dict(radius_ticks=evidence['frame']['radius_ticks'], projector_sha256=evidence['projector_sha256'])
+    model = SimpleNamespace(n=src.n, states=[src.states(k)], path=root)
+    rng = np.random.default_rng(1442)
+    raw = rng.normal(size=(21, states.shape[1]))+1j*rng.normal(size=(21, states.shape[1]))
+    raw[3] = 0.
+    raw[-1] *= 1.e-28
+    e = np.linspace(-2., -.5, len(raw))
+    lower = 1.-e
+    for sign, step in [(1, 3), (-1, 7)]:
+        h = .5*(matrices[0] if sign == 1 else matrices[0].conj())
+        frame = states.T if sign == 1 else states.T.conj()
+        q = np.linalg.qr(frame, mode='complete')[0][:, src.n:]
+        vals, vecs = np.linalg.eigh(q.conj().T@h@q)
+        assert vals.min() >= 1.
+        u = q@vecs
+        b = (raw@q.conj())@q.T
+        exact = ((b@u.conj())/(vals[None]-e[:, None]))@u.T
+        truth = np.sum(b.conj()*exact, axis=1).real
+        reference = None
+        for single, batch in ((False, 0), (False, 13), (True, 13)):
+            options = SimpleNamespace(records=[record], q=src.q, folder=src.folder, batch=batch,
+                                      steps=6, variance=True, single=single)
+            op = Shifted(options, model, 0, xp, 3)
+            assert op.op.batch == op.trial_op.batch == 3 and op.batch == (batch or 3)
+            assert op.op.dtype == xp.complex128
+            assert op.trial_op.dtype == (xp.complex64 if single else xp.complex128)
+            args = (xp.asarray(b), xp.asarray(e), xp.asarray(lower), sign, step,
+                    None if step < src.n else device_rows(states, sign, xp))
+            y, top, delta = (host(xp, a) for a in op.solve(*args))
+            y2, residual, _ = (host(xp, a) for a in op.solve(*args, matrix=True))
+            assert y.dtype == y2.dtype == residual.dtype == np.complex128
+            np.testing.assert_allclose(y, y2, rtol=1.e-6 if single else 1.e-11, atol=1.e-13)
+            expected = b-y2@h.T+e[:, None]*y2
+            np.testing.assert_allclose(residual, expected, rtol=1.e-9, atol=2.e-13)
+            assert np.all(top >= truth-1.e-12) and np.all(top <= truth*1.05+1.e-12)
+            assert np.all(np.linalg.norm((y-exact)@q.conj(), axis=1) <= delta+1.e-12)
+            assert not y[3].any() and np.linalg.norm(y[-1]) > 0.
+            if reference is None:
+                reference = top
+            np.testing.assert_allclose(top, reference, rtol=1.e-4 if single else 1.e-10, atol=1.e-12)
+    print('Shifted double residuals passed with both trial precisions', xp.__name__)
+
+
 def synthetic(work, args, xp):
     sample = work/'source'
     fixture(sample)
@@ -399,6 +455,9 @@ def synthetic(work, args, xp):
              'positive --tail-steps')
     rejected(lambda: probe.run(src, [3]*3, 2.71, args.weights, tail_variance=True, xp=xp),
              'Use tail options')
+    for params in (dict(tail_batch=9), dict(tail_single=True), dict(tail_batch=-1)):
+        rejected(lambda: probe.run(src, [3]*3, 2.71, args.weights, tail_edge_ry=1.6, xp=xp, **params),
+                 'positive --tail-steps')
     matrix_scan(src, args.weights, work, xp)
     # A finite star, complete product space and a nonzero added bare interaction.
     options = dict(q=2, all_products=True, extend_density=True, tail_edge_ry=1.6,
@@ -522,6 +581,20 @@ def silicon(root, args, xp):
         for value in ref:
             verify(full['band_tail']['target'], value*np.outer(c, c))
         print('SILICON_MATRIX', n, full['band_tail']['target']['unit_mixture_range_eV'])
+        fast = probe.run(here, [3]*3, 2.71, args.weights, iterations=0, tail_audit=parts, tail_qe=root,
+                         tail_steps=8, tail_variance=True, tail_geometry=True, batch=3, field_batch=2,
+                         final_batch=7 if n == 14 else 0, tail_batch=7, tail_single=True, xp=xp)
+        check(fast, ref, 'QE point reports', f'SILICON_SINGLE_{n}')
+        single = fast['band_tail']
+        assert single['tail_batch'] == 7 and single['tail_single']
+        np.testing.assert_allclose(single['interval_eV'], [low, high], atol=1.e-6, rtol=0.)
+        multi = sub.run(here, [3]*3, 2.71, args.weights, basis, iterations=0, tail_audit=parts, tail_qe=root,
+                        tail_steps=8, tail_variance=True, tail_geometry=True, batch=3, field_batch=2,
+                        final_batch=7 if n == 14 else 0, tail_batch=9, tail_single=True, xp=xp)
+        assert multi['band_tail']['tail_single'] and multi['band_tail']['tail_batch'] == 9
+        for value in ref:
+            verify(multi['band_tail']['target'], value*np.outer(c, c))
+        print('SILICON_SINGLE_MATRIX', n, multi['band_tail']['target']['unit_mixture_range_eV'])
     # Reuse the 14-band inverse without a scan manifest. Specify the
     # 20-band operator and regenerate both actions on the final states.
     trial = root/'trial'
@@ -575,6 +648,8 @@ def main():
     moments(xp)
     variance(xp)
     matrices(xp)
+    with tempfile.TemporaryDirectory() as work:
+        proposal_precision(Path(work).resolve(), xp)
     with tempfile.TemporaryDirectory() as work:
         synthetic(Path(work).resolve(), args, xp)
     if all(opt):
