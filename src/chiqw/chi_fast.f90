@@ -45,6 +45,7 @@ module m_chi_fast
   public :: chi_fast_init, chi_fast_pairs, chi_gpu_inverse
   logical, protected, public, save :: gpu_inverse = .false.
   logical, save :: gpu_head = .false., static_series = .false., static_moments = .false.
+  integer, save :: frozen(2) = 0
   public :: chi_fast_series
 
   integer, save :: n1 = 0, n2 = 0, n3 = 0, ngrid = 0, ldg = 0
@@ -181,25 +182,75 @@ contains
     end select
   end function
 
-  subroutine chi_fast_series(comm, rank, fast, nf, eta)
-    use mpi, only: MPI_Bcast, MPI_LOGICAL, MPI_SUCCESS
-    integer, intent(in) :: comm, rank, fast, nf
-    real(8), intent(in) :: eta
+  subroutine read_frozen()
+    character(32) :: value
+    integer :: stat, k, n
+    frozen = 0
+    call get_environment_variable('RESPACK_STATIC_FROZEN_BANDS', value, status=stat)
+    if (stat == 1) return
+    if (stat /= 0) error stop 'chi_fast: cannot read RESPACK_STATIC_FROZEN_BANDS'
+    n = len_trim(value)
+    k = index(value,':')
+    if (k <= 1 .or. k >= n) error stop 'frozen: expected first:last'
+    if (verify(value(:k-1)//value(k+1:n),'0123456789') /= 0 .or. &
+        value(:1) == '0' .or. value(k+1:k+1) == '0') error stop 'frozen: expected first:last'
+    read(value(:k-1),*,iostat=stat) frozen(1)
+    if (stat /= 0) error stop 'frozen: invalid first band'
+    read(value(k+1:n),*,iostat=stat) frozen(2)
+    if (stat /= 0) error stop 'frozen: invalid last band'
+  end subroutine
+
+  pure logical function frozen_pair(i, j)
+    integer, intent(in) :: i, j
+    frozen_pair = i >= frozen(1) .and. i <= frozen(2) .and. j >= frozen(1) .and. j <= frozen(2)
+  end function
+
+  subroutine chi_fast_series(comm, rank, fast, nf, eta, crpa, n, occ, skip, energy, mu, prob)
+    use mpi, only: MPI_Bcast, MPI_LOGICAL, MPI_INTEGER, MPI_SUCCESS
+    use ieee_arithmetic, only: ieee_is_finite
+    use m_static_gap, only: frozen_gap
+    integer, intent(in) :: comm, rank, fast, nf, crpa, n, occ, skip
+    real(8), intent(in) :: eta, energy(:,:), mu
+    complex(8), intent(inout) :: prob(:,:)
+    real(8), parameter :: tol = 1.d-10
+    real(8) :: gap, defect
     integer :: stat
     logical :: rule(2)
     if (rank == 0) then
       rule(1) = static_switch('RESPACK_STATIC_SERIES')
       rule(2) = static_switch('RESPACK_STATIC_MOMENTS')
+      call read_frozen()
     end if
     call MPI_Bcast(rule, 2, MPI_LOGICAL, 0, comm, stat)
     if (stat /= MPI_SUCCESS) error stop 'chi_fast: MPI_Bcast failed'
+    call MPI_Bcast(frozen, 2, MPI_INTEGER, 0, comm, stat)
+    if (stat /= MPI_SUCCESS) error stop 'chi_fast: frozen band broadcast failed'
     static_series = rule(1)
     static_moments = rule(2)
     if (static_moments .and. .not. static_series) &
       error stop 'chi_fast: RESPACK_STATIC_MOMENTS requires RESPACK_STATIC_SERIES=1'
+    if (frozen(1) /= 0) then
+      if (.not. static_series .or. crpa /= 1 .or. fast /= 1 .or. nf /= 1) &
+        error stop 'frozen: requires fast static band-cRPA with RESPACK_STATIC_SERIES=1'
+      if (n < 2 .or. n > size(energy,1) .or. n > size(prob,1)) error stop 'frozen: wrong spectrum length'
+      if (.not. all(ieee_is_finite(energy(:n,:)))) error stop 'frozen: nonfinite energy'
+      call frozen_gap(frozen(1),frozen(2),occ,skip,minval(energy(:n,:),dim=2),maxval(energy(:n,:),dim=2),mu,eta,gap)
+      if (.not. all(ieee_is_finite(abs(prob(:n,:)))) .or. any(abs(aimag(prob(:n,:))) > tol) .or. &
+          any(real(prob(:n,:)) < 0.d0) .or. any(real(prob(:n,:)) > 1.d0+tol)) error stop 'frozen: invalid probability'
+      defect = maxval(abs(prob(frozen(1):frozen(2),:)-zone))
+      if (defect > tol) error stop 'frozen: declared bands are not completely projected'
+      prob(:n,:) = min(real(prob(:n,:)),1.d0)
+      prob(frozen(1):frozen(2),:) = zone
+      if (rank == 0) then
+        write(*,'(a,i0,a,i0)') ' chi_fast: static frozen bands ',frozen(1),':',frozen(2)
+        write(*,'(a,3es24.15)') ' chi_fast: gap, eta (Ha), projector defect ',gap,eta,defect
+      end if
+    else if (eta == 0.d0) then
+      error stop 'chi_fast: zero broadening requires RESPACK_STATIC_FROZEN_BANDS'
+    end if
     if (static_series) then
-      if (fast /= 1 .or. nf /= 1 .or. .not. (eta > 0.d0)) &
-        error stop 'chi_fast: static series requires flg_fast=1, one frequency and positive broadening'
+      if (fast /= 1 .or. nf /= 1 .or. .not. ieee_is_finite(eta) .or. eta < 0.d0) &
+        error stop 'chi_fast: static series requires flg_fast=1, one frequency and nonnegative broadening'
       if (rank == 0) write(*,'(a)') ' chi_fast: static tetrahedron series enabled'
       if (rank == 0 .and. static_moments) write(*,'(a)') ' chi_fast: static tetrahedron moments enabled'
     end if
@@ -846,14 +897,13 @@ contains
               if (velocity_active) call velocity_add(ik, ib + off_v, jb + off_o, wf_sp, sumv)
               vm(:) = sumv(:)*zimag
               del = E_VIR(ib, numirr(ikq)) - E_OCC(jb, numirr(ik))
-              if (abs(del) < delt) del = delt
               nlvm = zzero
               if (size(MAT_NL, 2) > 0) nlvm(:) = MAT_NL(:, ib + off_v, jb + off_o, numirr(ik))
-              vm(:) = -zimag*(vm(:) - nlvm(:))/del
-              do ix = 1, 3
-                V(row, ix) = vm(ix)
-                if (abs(del) <= delt) V(row, ix) = zzero
-              end do
+              if (abs(del) <= delt .or. frozen_pair(ib+off_v,jb+off_o)) then
+                V(row, :) = zzero
+              else
+                V(row, :) = -zimag*(vm(:) - nlvm(:))/del
+              end if
             end if
           end do
         end do
@@ -959,14 +1009,13 @@ contains
               if (velocity_active) call velocity_add(ik, ib + off_v, jb + off_o, wf_sp, sumv)
               vm(:) = sumv(:)*zimag
               del = E_VIR(ib, numirr(ikq)) - E_OCC(jb, numirr(ik))
-              if (abs(del) < delt) del = delt
               nlvm = zzero
               if (size(MAT_NL, 2) > 0) nlvm(:) = MAT_NL(:, ib + off_v, jb + off_o, numirr(ik))
-              vm(:) = -zimag*(vm(:) - nlvm(:))/del
-              do ix = 1, 3
-                V(row, ix) = vm(ix)
-                if (abs(del) <= delt) V(row, ix) = zzero
-              end do
+              if (abs(del) <= delt .or. frozen_pair(ib+off_v,jb+off_o)) then
+                V(row, :) = zzero
+              else
+                V(row, :) = -zimag*(vm(:) - nlvm(:))/del
+              end if
             end if
           end do
         end do
@@ -1215,14 +1264,13 @@ contains
               if (velocity_active) call velocity_add(ik, ib + off_v, jb + off_o, wf_sp, sumv)
               vm(:) = sumv(:)*zimag
               del = E_VIR(ib, numirr(ikq)) - E_OCC(jb, numirr(ik))
-              if (abs(del) < delt) del = delt
               nlvm = zzero
               if (size(MAT_NL, 2) > 0) nlvm(:) = MAT_NL(:, ib + off_v, jb + off_o, numirr(ik))
-              vm(:) = -zimag*(vm(:) - nlvm(:))/del
-              do ix = 1, 3
-                V(row, ix) = vm(ix)
-                if (abs(del) <= delt) V(row, ix) = zzero
-              end do
+              if (abs(del) <= delt .or. frozen_pair(ib+off_v,jb+off_o)) then
+                V(row, :) = zzero
+              else
+                V(row, :) = -zimag*(vm(:) - nlvm(:))/del
+              end if
             end block
           end do
           !$omp end parallel do
@@ -1313,6 +1361,10 @@ contains
         do lp = lpa, lpb
           ip = tpairs(tstart(itl) + lp - 1)
           jb = jpair(ip); ib = ipair(ip)
+          if (frozen_pair(ib+off_v,jb+off_o)) then
+            Wo(NTK*(lp-1)+1:NTK*lp, :) = zzero
+            cycle
+          end if
           do ik = 1, NTK
             e1(k3d(ik)) = cmplx(E_OCC(jb, numirr(ik)), 0d0, 8)
             e2(k3d(ik)) = cmplx(E_VIR(ib, numirr(kpq(ik))), 0d0, 8)

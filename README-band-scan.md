@@ -14,6 +14,12 @@ checked prefix. An optional [independent level count](README-qe-count.md)
 can exclude missing states below selected cuts. Both utilities require
 scalar norm-conserving inputs.
 
+For a checked [zero-broadening calculation](README-static-series.md#zero-broadening-for-frozen-bands)
+set `RESPACK_STATIC_FROZEN_BANDS` and `RESPACK_STATIC_SERIES=1`
+throughout the scan. Use a fresh directory for each width and
+projector convention. The gap check includes the lower band prefix
+even for an incremental calculation.
+
 ## Example
 
 Start from an existing directory `model` with `dir-wfn` and `dir-wan`

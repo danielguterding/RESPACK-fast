@@ -8,8 +8,37 @@ module m_static_gap
   use ieee_arithmetic, only: ieee_is_finite
   implicit none
   private
-  public :: static_gap
+  public :: static_gap, frozen_gap
 contains
+  ! Extremal band energies on the whole k mesh give a gap for every
+  ! tetrahedron, translated final mesh and pair outside the frozen square.
+  ! No sorting assumption within a band class. Energies are in Hartree.
+  subroutine frozen_gap(first, last, occ, skip, bottom, top, mu, eta, gap)
+    integer, intent(in) :: first, last, occ, skip
+    real(real64), intent(in) :: bottom(:), top(:), mu, eta
+    real(real64), intent(out) :: gap
+    integer :: n, i
+    real(real64) :: low, high
+    n = size(bottom)
+    if (size(top) /= n .or. skip < 0 .or. skip > occ .or. occ < 1 .or. occ >= n .or. &
+        first < 1 .or. first > last .or. last > n) error stop 'frozen: invalid band range'
+    if (.not. all(ieee_is_finite(bottom)) .or. .not. all(ieee_is_finite(top)) .or. &
+        .not. all(ieee_is_finite([mu,eta])) .or. eta < 0 .or. any(bottom > top)) error stop 'frozen: bad spectrum'
+    if (any(top(:skip) >= mu) .or. any(bottom(occ+1:) <= mu) .or. &
+        any(bottom(skip+1:occ) > mu) .or. any(top(skip+1:occ) < mu)) error stop 'frozen: invalid band classes'
+    low = minval(bottom(skip+1:))
+    high = maxval(top(:occ))
+    gap = huge(gap)
+    do i=1,occ
+      if (i < first .or. i > last) gap = min(gap,low-top(i))
+    end do
+    do i=skip+1,n
+      if (i < first .or. i > last) gap = min(gap,bottom(i)-high)
+    end do
+    if (.not. ieee_is_finite(gap) .or. gap == huge(gap) .or. gap <= max(eta, tiny(gap))) &
+      error stop 'frozen: retained transition gap must exceed broadening'
+  end subroutine
+
   ! A two-node Gauss rule for each repeated-vertex (five-knot) measure.
   ! The caller has checked that the gaps are positive and narrowly spaced.
   pure subroutine gauss_two(gap, eta, lo, value)
@@ -47,7 +76,8 @@ contains
     real(real64) :: lo, hi
 
     if (.not. all(ieee_is_finite(gap)) .or. .not. ieee_is_finite(eta) .or. &
-        minval(gap) < -1.e-12_real64 .or. eta <= tiny(eta)) error stop 'static_gap: invalid energies'
+        minval(gap) < -1.e-12_real64 .or. eta < 0 .or. max(eta,minval(gap)) <= tiny(eta)) &
+      error stop 'static_gap: invalid energies'
     if (present(moments)) then
       if (moments) then
         lo = minval(gap)

@@ -1018,13 +1018,15 @@
       !--
       N_occ=N_docc+N_pocc
       N_vir=N_uocc+N_pocc
+      call chi_fast_series(comm_glb,myrank_glb,flg_fast,nen,delt,
+     + flg_cRPA_band,N_CALC_BAND,N_occ,N_docc,E_EIGI,FermiEnergy,
+     + prob)
       call band_sum_begin(comm_glb,myrank_glb,num_of_comm,
      + flg_calc_type,nen,flg_cRPA_band,Nk_irr,Nq_irr,N_CALC_BAND,
      + N_occ,N_docc,N_vir,WindowInside,Ns,Nb,flg_async_eps,
      + flg_fast,FermiEnergy,band_min,band_max,E_AVE,delta_ex)
       call velocity_begin(comm_glb,myrank_glb,flg_fast,
      + flg_cRPA_band,N_CALC_BAND,N_occ,Nk_irr,numirr,trs)
-      call chi_fast_series(comm_glb,myrank_glb,flg_fast,nen,delt)
       if(myrank_glb.eq.MPI_io_rank)then 
        write(6,*)'N_occ=',N_occ 
        write(6,*)'N_vir=',N_vir  

@@ -22,6 +22,15 @@ import numpy as np
 from calc_w4_gpu import numbers, require
 
 
+def frozen_bands(value, n):
+    """Parse an explicit one-based range just as in chi_fast."""
+    require(isinstance(value, str) and len(value) <= 32 and
+            re.fullmatch(r'[1-9][0-9]*:[1-9][0-9]*', value.rstrip(' ')), 'Expected frozen bands first:last')
+    first, last = map(int, value.split(':'))
+    require(1 <= first <= last <= n, 'Invalid frozen band range')
+    return first, last
+
+
 def digest(path):
     value = hashlib.sha256()
     with path.open('rb') as f:
@@ -295,7 +304,10 @@ def step(root, template, program, launcher, parent, folder, end, shift_ef=None):
     # Stream verbose production logs rather than loading the pair list into RAM.
     finished = False
     velocity = series = moments = False
-    output, windows, records = [], [], []
+    output, windows, records, frozen = [], [], [], []
+    expected = before['settings'].get('RESPACK_STATIC_FROZEN_BANDS')
+    if expected is not None:
+        frozen_bands(expected, end)
     with log.open(errors='replace') as f:
         for line in f:
             if '#TOTAL TIME=' in line:
@@ -306,6 +318,8 @@ def step(root, template, program, launcher, parent, folder, end, shift_ef=None):
                 series = True
             if 'chi_fast: static tetrahedron moments enabled' in line:
                 moments = True
+            if 'chi_fast: static frozen bands ' in line:
+                frozen.append(line.split()[-1])
             if 'transition_grid ' in line:
                 records.append(line.split('transition_grid ', 1)[1].strip())
             if 'band_sum excitation window' in line:
@@ -313,6 +327,8 @@ def step(root, template, program, launcher, parent, folder, end, shift_ef=None):
             if 'band_sum occupied skip count base' in line:
                 output.append(list(map(int, line.split()[-4:])))
     require(finished and len(output) == 1, f'No verified band sum in {log}')
+    require(frozen == ([] if expected is None else [expected.rstrip(' ')]),
+            'MPI launch changed the requested frozen bands')
     require(velocity == ('velocity_prefix_sha256' in before['settings']) and
             series == (before['settings'].get('RESPACK_STATIC_SERIES', '').rstrip() == '1') and
             moments == (before['settings'].get('RESPACK_STATIC_MOMENTS', '').rstrip() == '1'),

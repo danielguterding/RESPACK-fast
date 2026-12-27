@@ -100,6 +100,13 @@ classes and checks that they occupy contiguous ranges. Use `standard`,
 Set `velocity` to `kinetic` to use only the plane-wave momentum or to
 `external` to require `--velocity` in the target Bloch gauge.
 
+The optional sixth field `"frozen_bands": "4:6"` declares an
+inclusive one-based range of fully projected bands. See the
+[gap and projection checks](README-static-series.md#zero-broadening-for-frozen-bands).
+This option requires `series` or `moments`. It is mandatory if the
+width in `dat.ttrhdrn` is zero. A scan without an operator
+specification obtains the range from `band-sum.json`.
+
 ```bash
 python3 util/probe_eps_gpu.py trial result.json --mesh 3 3 3 \
   --operator-spec operator.json --velocity velocity.bin --orbital 1 \

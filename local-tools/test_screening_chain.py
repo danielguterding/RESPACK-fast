@@ -14,11 +14,14 @@ from test_chiqw_bands import compare, direct, fixture, record, scan, schur, w4
 from test_chiqw_velocity import write_table
 
 
-def wannier(root):
+def wannier(root, frozen=False):
     """External orbitals and cRPA weights from the same three columns."""
     wave, wan = root/'dir-wfn', root/'dir-wan'
     points = np.rint(3*np.loadtxt(wave/'dat.sample-k', skiprows=1)).astype(int)
     u = np.array([[1., 0., 0.], [0., .6, 0.], [0., .8, 0.], [0., 0., 1.]])
+    if frozen:
+        # Completely projected bands 3 and 4, with roundoff on band 4.
+        u[1:] = [[0., 1.-1.e-15, 0.], [0., 0., .6], [0., 0., .8]]
     us = ''.join(' '.join(f'({x},0.)' for x in row)+'\n' for row in u)
     (wan/'dat.ns-nb').write_text('2 4\n'*27)
     (wan/'dat.umat').write_text('3\n'+27*us)

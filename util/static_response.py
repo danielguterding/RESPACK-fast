@@ -12,7 +12,7 @@ import tempfile
 import numpy as np
 
 from calc_w4_gpu import geometry, host, indices, numbers, require, space
-from scan_bands import digest, threshold, velocity_hash, wave_hash
+from scan_bands import digest, frozen_bands, threshold, velocity_hash, wave_hash
 
 
 def probabilities(path, count, n, nw):
@@ -72,13 +72,16 @@ def operator_settings(path, velocity):
 
     data = path.read_bytes()
     spec = json.loads(data, object_pairs_hook=unique)
-    require(type(spec) is dict and set(spec) == {'bands', 'fermi_Ha', 'max_excitation_Ha',
-                                                'integration', 'velocity'}, 'Invalid operator fields')
+    require(type(spec) is dict and set(spec)-{'frozen_bands'} ==
+            {'bands', 'fermi_Ha', 'max_excitation_Ha', 'integration', 'velocity'}, 'Invalid operator fields')
     require(type(spec['bands']) is int and 1 < spec['bands'] < 2**31
             and all(type(spec[k]) in (int, float) and abs(spec[k]) < np.inf
                     for k in ('fermi_Ha', 'max_excitation_Ha'))
             and spec['max_excitation_Ha'] > 0 and spec['integration'] in ('standard', 'series', 'moments'),
             'Invalid operator parameters')
+    if 'frozen_bands' in spec:
+        frozen_bands(spec['frozen_bands'], spec['bands'])
+        require(spec['integration'] != 'standard', 'Frozen bands require the static series')
     require(spec['velocity'] == ('external' if velocity is not None else 'kinetic'),
             'Choose --velocity exactly for external velocity')
     return spec, hashlib.sha256(data).hexdigest()
@@ -124,6 +127,9 @@ class Model:
             require(all(v in ('', '0', '1') for v in rule) and (rule[1] != '1' or rule[0] == '1'),
                     'Invalid static integration rule')
             self.series, self.moments = (v == '1' for v in rule)
+            settings = manifest['signature']['settings']
+            self.frozen = (frozen_bands(settings['RESPACK_STATIC_FROZEN_BANDS'], self.n)
+                           if 'RESPACK_STATIC_FROZEN_BANDS' in settings else ())
             table = manifest.get('velocity_file')
             require(not velocity or table, 'No external velocity in the source calculation')
             self.velocity = Path(velocity or table) if table else None
@@ -134,12 +140,15 @@ class Model:
             self.excitation = float(self.spec['max_excitation_Ha'])
             self.series = self.spec['integration'] != 'standard'
             self.moments = self.spec['integration'] == 'moments'
+            self.frozen = (frozen_bands(self.spec['frozen_bands'], self.n) if 'frozen_bands' in self.spec else ())
             self.velocity = Path(velocity) if velocity is not None else None
             self.skip = int(np.sum(energy[:, :self.n].max(axis=0) < self.mu))
             self.occ = int(np.sum(energy[:, :self.n].min(axis=0) <= self.mu))
         require(all(type(i) is int for i in [self.skip, self.occ, self.n]) and
                 0 <= self.skip <= self.occ < self.n and self.occ > 0 and self.excitation > 0
-                and self.parameters.shape == (3,) and self.parameters.min() > 0
+                and self.parameters.shape == (3,) and np.isfinite(self.parameters).all()
+                and self.parameters[1:].min() > 0 and self.parameters[0] >= 0
+                and (self.parameters[0] > 0 or self.frozen) and (not self.frozen or self.series)
                 and np.isfinite([self.mu, self.excitation]).all(), 'Invalid integration parameters')
         require(self.n <= self.available, 'Not enough bands')
         self.energy = energy[:, :self.n]
@@ -155,6 +164,33 @@ class Model:
             size, self.nw, tail = struct.unpack('<3i', f.read(12))
         require(size == tail == 4 and self.nw > 0, 'Invalid Wannier header')
         self.prob = probabilities(path/'dir-wan', len(self.ids), self.n, self.nw)
+
+        if self.frozen:
+            self.check_frozen()
+
+    def check_frozen(self):
+        first, last = self.frozen
+        inside = np.arange(1, self.n+1)
+        inside = (inside >= first) & (inside <= last)
+        left = self.energy[:, :self.occ]
+        right = self.energy[:, self.skip:]
+        lower = min(right.min()-left[:, ~inside[:self.occ]].max(initial=-np.inf),
+                    right[:, ~inside[self.skip:]].min(initial=np.inf)-left.max())
+        require(np.isfinite(lower) and lower > max(self.parameters[0], np.finfo(float).tiny),
+                'Retained transition gap must exceed broadening')
+        require(np.isfinite(self.prob).all() and self.prob.min() >= 0. and self.prob.max() <= 1.+1.e-10
+                and abs(self.prob[:, inside]-1.).max() <= 1.e-10, 'Incomplete frozen projection')
+        np.minimum(self.prob, 1., out=self.prob)
+        self.prob[:, inside] = 1.
+
+    def optical_keep(self, gap, start):
+        keep = abs(gap) > self.parameters[0]
+        if self.frozen:
+            first, last = self.frozen
+            lo, hi = max(first-1-start, 0), min(last-start, gap.shape[1])
+            if lo < hi:
+                keep[first-1:last, lo:hi] = False
+        return keep
 
     def operator_report(self):
         if self.spec is None:
@@ -230,7 +266,8 @@ class Model:
 
     def weights(self, program, target, gamma, scratch):
         """Integrate both static signs. Keep the two partially occupied energy tables distinct."""
-        header = np.array([1, *self.mesh, self.n, self.occ, self.skip, gamma, self.series+self.moments], dtype='<i4')
+        header = np.array([2 if self.frozen else 1, *self.mesh, self.n, self.occ,
+                           self.skip, gamma, self.series+self.moments, *self.frozen], dtype='<i4')
         nt = len(self.ids)
         size = nt*self.occ*(self.n-self.skip)
         space(scratch, 16*size+8*nt*(1+self.n)+256)
@@ -244,9 +281,9 @@ class Model:
                 (target+1).astype('<i4').tofile(f)
                 self.energy[self.ids].T.astype('<f8').tofile(f)
             subprocess.run([str(program), str(req), str(out)], check=True)
-            require(out.stat().st_size == 36+16*size, 'Incomplete response weights')
+            require(out.stat().st_size == header.nbytes+16*size, 'Incomplete response weights')
             with out.open('rb') as f:
-                require(np.array_equal(np.fromfile(f, dtype='<i4', count=9), header), 'Wrong grid')
+                require(np.array_equal(np.fromfile(f, dtype='<i4', count=header.size), header), 'Wrong grid')
                 return np.fromfile(f, dtype='<c16').reshape(self.n-self.skip, self.occ, nt)
 
 
@@ -426,7 +463,7 @@ class Response:
             kinetic += xp.asarray(m.correction(k, axis, host(xp, kinetic), first))
         e = m.energy[m.ids[k]]
         gap = xp.asarray(e[None, first:first+len(final)]-e[:m.occ, None])
-        keep = abs(gap) > m.parameters[0]
+        keep = m.optical_keep(gap, first)
         return xp.where(keep, kinetic/xp.where(keep, gap, 1.), 0.)
 
     def initial(self, rows, phase, index):

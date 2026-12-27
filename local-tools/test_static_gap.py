@@ -67,10 +67,12 @@ def main():
     gaps.extend(1.+r*rng.uniform(-1., 1., 4) for r in np.geomspace(.00001, .4, 25))
     eta = .0036749155045052626
     cases = [(-g/2, g/2, eta if i != 5 else eta/10) for i, g in enumerate(np.array(gaps))]
+    cases.extend((-g/2, g/2, 0.) for g in np.array(gaps) if g.min() > 0)
+    full_count = len(cases)
     # Clip to the tetrahedron touching vertex one, once for each Fermi cut.
     a = np.array([-.5, .25, .75, .5])
     b = np.array([.31, .12, .39, .24])
-    cases.extend([(a, b, eta), (-b, -a, eta)])
+    cases.extend([(a, b, eta), (-b, -a, eta), (a, b, 0.), (-b, -a, 0.)])
     source = Path(__file__).resolve().parents[1]/'src/chiqw'
     files = [source/f for f in ('static_gap.f90', 'm_tetrahedron_soa.f90', 'm_tetrahedron_fast.F')]
     with tempfile.TemporaryDirectory() as work:
@@ -83,7 +85,7 @@ def main():
     data = np.fromstring(out.stdout, sep=' ').view(np.complex128).reshape(len(cases), 2, 4)
     worst = 0.
     for i, (e, f, w) in enumerate(cases):
-        if i < len(gaps):
+        if i < full_count:
             expected = exact(f-e, w)
             values = [data[i, 0]]
             if min(f) > 0.:

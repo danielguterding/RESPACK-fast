@@ -67,7 +67,7 @@ def changes(op, target):
         weight = xp.asarray(w)
         e = m.energy[j]
         gap = xp.asarray(e[None, first:last]-e[:m.occ, None])
-        keep = abs(gap) > m.parameters[0]
+        keep = m.optical_keep(gap, first)
         reciprocal = xp.where(keep, 1./xp.where(keep, gap, 1.), 0.)
         amp = xp.empty((6, *weight.shape), dtype=xp.complex128)
         for axis in range(3):

@@ -19,6 +19,73 @@ a [band scan](README-band-scan.md) and when comparing direct and
 reweighted Fermi levels. Calculations with a separate intraband
 term retain its existing implementation.
 
+## Zero broadening for frozen bands
+
+A fast band-cRPA run can evaluate the static limit directly when
+the only transitions with a small or vanishing gap lie entirely
+within the fully projected part of the target space. Declare that
+part as one inclusive, one-based interval of **Bloch bands**. For
+example, for a calculation where bands 4 through 6 belong to the
+target at every k point, set
+
+```bash
+export RESPACK_STATIC_SERIES=1
+export RESPACK_STATIC_FROZEN_BANDS=4:6
+```
+
+and in `&param_chiqw` use `flg_fast=1`, `flg_cRPA=1`,
+`Num_freq_grid=1` and `Green_func_delt=0.d0` in eV. This also
+works at positive broadening below the checked gap. The range is
+an explicit assertion about the physical subspace. Its membership
+does not follow from a small band gap alone.
+
+The code checks all of the following before a band extension changes
+the offset into the wave function file.
+
+* Every declared band has weight within $10^{-10}$ of one at every
+  k. The calculation uses exactly one for these weights, removes
+  spurious imaginary parts up to $10^{-10}$ and caps overshoots of
+  at most $10^{-10}$ at one elsewhere. Larger defects, negative
+  weights and nonfinite values stop the calculation.
+* The fully occupied, partially occupied and empty classes are
+  consecutive. Over **all** initial and final bands through
+  `N_CALC_BAND` outside the frozen square, the minimum final energy
+  minus maximum initial energy for each pair must exceed the
+  broadening. This sufficient condition deliberately ignores
+  momentum restrictions, energy cutoffs and Fermi clipping. It
+  implies a strictly positive gap on each surviving tetrahedron
+  since its energies are affine. All partially occupied bands
+  must therefore be in the declared window.
+* The log reports `static frozen bands`, the minimum retained gap,
+  the broadening in Hartree and the largest frozen projector defect.
+  Every MPI rank receives the same range. The scan driver checks
+  it against the requested settings.
+
+Pairs inside the square have zero weight and bypass the quadrature
+and optical division. All other pairs still go through both Fermi
+cuts. This is a choice of exact exclusion for the declared bands.
+It changes the model if the supplied orbitals only approximately
+span those bands. Use the same choice at every width, including
+the reference run. No change to a previously saved inverse is made.
+A zero width without the checked range is rejected.
+
+For a zero-width [matrix-free probe](README-probe-eps.md), build
+`calc_chiqw_weights` and the Python tools from the same commit.
+The private stream carries and echoes the frozen band indices only
+when requested. The helper validates the spectrum again. A scan
+replay reads the setting from its manifest. An explicit trial
+specification instead takes an optional `"frozen_bands": "4:6"`
+field with `"integration": "series"` or `"moments"`. The width
+still comes from `dir-eps/dat.ttrhdrn`.
+
+The synthetic regression exercises the partially occupied case,
+positive and zero widths, invalid inputs, band extension, Fermi
+shift, every column of the inverse and its adjoint. Use
+
+```bash
+ctest --test-dir build/cpu -R static_frozen --output-on-failure
+```
+
 ## Formula
 
 Let $d_i$ be the four gaps on a clipped piece, $\eta>0$ the
@@ -186,8 +253,9 @@ RESPACK_STATIC_SERIES=1 python3 local-tools/test_chiqw_bands.py \
 The first test uses 105-digit Hermite divided differences of
 $z^3\log(z)/6$, whose fourth derivative is $1/z$. It covers repeated
 gaps, nearly equal gaps, zero gaps, subdivisions, normalization
-and both types of Fermi cut. The maximum relative difference in
-37 cases was below $9\times10^{-16}$ with gfortran 13.
+and both types of Fermi cut, including the zero-width limit for
+strictly positive gaps. The maximum relative difference in
+70 cases was below $9\times10^{-16}$ with gfortran 13.
 
 The moments test checks 50 cases with 41 eligible for the short
 formula. It includes both sides of the spread threshold, both Fermi
