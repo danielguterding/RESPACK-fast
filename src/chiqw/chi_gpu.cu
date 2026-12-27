@@ -61,6 +61,10 @@ typedef __half hf;
 
 static struct {
   int init, dev, verbose;
+  int head, inverse, gemm_dp;     // optional Gamma products, checked dielectric solve and FP64 chi
+  int nu, head_ng, head_nj, head_ni;
+  double *gv; size_t gv_cap;
+  zc *zwork; size_t zwork_cap;    // shared scratch for Gamma and double-precision chi products
   int integ;                     // integrated GPU (APU, shares the system memory)
   int upl;                       // uploads from host memory: 0 asynchronous, 1 each one waited for, 2 via pinned staging
   int overlap;                   // integrated GPUs: tetrahedron weights overlap the pair densities (chi_gpu_overlap)
@@ -208,6 +212,8 @@ static int h2d_2d(void *dst, size_t dpitch, const void *src, size_t spitch, size
   if (g.upl == 1) SYNC();
   return 0;
 }
+
+#include "chi_gpu_screening.h"
 
 // batched 3D FFT plans (backward and forward share a plan) for the batch sizes that occur
 static struct { int batch, sp; cufftHandle h; } pcache[32];
@@ -707,7 +713,10 @@ extern "C" int chi_gpu_init(int n1, int n2, int n3, int fbatch, int verbose, int
   } else {
     CK(cudaMalloc((void **)&g.f, g.ngrid * g.fbatch * sizeof(zc)));
   }
-  { const char *e = getenv("RESPACK_GPU_GEMM"); g.gemm_mp = (e && strcmp(e, "fp16") == 0); }
+  { const char *e = getenv("RESPACK_GPU_GEMM");
+    g.gemm_mp = (e && strcmp(e, "fp16") == 0);
+    g.gemm_dp = (e && strcmp(e, "fp64") == 0);
+  }
   g.fused = 0;
 #ifdef RESPACK_HIP
   {   // RDNA2 (gfx103x, also gfx1035 run as gfx1030): fused kernel unless RESPACK_GPU_GEMM=blas or fp16
@@ -715,7 +724,7 @@ extern "C" int chi_gpu_init(int n1, int n2, int n3, int fbatch, int verbose, int
     hipDeviceProp_t pr;
     CK(hipGetDeviceProperties(&pr, g.dev));
     const int rdna2 = strncmp(pr.gcnArchName, "gfx103", 6) == 0;
-    g.fused = rdna2 && !g.gemm_mp && !(e && strcmp(e, "blas") == 0);
+    g.fused = rdna2 && !g.gemm_dp && !g.gemm_mp && !(e && strcmp(e, "blas") == 0);
     if (e && strcmp(e, "fused") == 0 && !rdna2)
       fprintf(stderr, "chi_gpu: RESPACK_GPU_GEMM=fused needs an RDNA2 GPU (gfx103x), not %s; using hipBLAS\n",
               pr.gcnArchName);
@@ -756,6 +765,7 @@ extern "C" int chi_gpu_init(int n1, int n2, int n3, int fbatch, int verbose, int
     g.rn_cuda = !(e && strcmp(e, "0") == 0) && pr.major >= 8;
   }
 #endif
+  if (init_screening()) return -1;
   g.init = 1;
   if (verbose) {
     cudaDeviceProp pr;
@@ -884,7 +894,8 @@ extern "C" int chi_gpu_q_begin(int NG, int nen, int lq0, const int *ext) {
 
 // pj, pi: 0-based band slots of the np pairs of this tile; nu: number of band slots
 extern "C" int chi_gpu_tile_begin(int rows, int nu, int np, const int *pj, const int *pi) {
-  g.rows = rows; g.np = np;
+  g.rows = rows; g.np = np; g.nu = nu;
+  g.head_ng = g.head_nj = g.head_ni = 0;
   if (ensure(&g.At, &g.At_cap, (size_t)g.NG * rows)) return -1;
   if (g.fft_sp) {
     if (ensure(&g.u4, &g.u4_cap, g.ngrid * (size_t)nu)) return -1;
@@ -902,21 +913,34 @@ extern "C" int chi_gpu_tile_begin(int rows, int nu, int np, const int *pj, const
 // scatter indices idx(1:ncoef) (0-based grid positions), then backward FFT
 extern "C" int chi_gpu_bands(int nb, int ldc, const zc *coef, int ncoef, const int *idx, int ubase) {
   if (nb <= 0) return 0;
-  if (ensure(&g.coef, &g.coef_cap, (size_t)ncoef * nb)) return -1;
+  // For the Gamma GEMM retain both uploads until chi_gpu_head. Allocate
+  // both slots up front, so the second upload cannot invalidate the first.
+  const bool keep = g.head && g.lq0;
+  if (keep) {
+    if (ubase == 0) {
+      if (nb >= g.nu) return -1;
+      g.head_ng = ncoef; g.head_nj = nb; g.head_ni = 0;
+    } else {
+      if (ubase != g.head_nj || ncoef != g.head_ng || nb != g.nu - ubase) return -1;
+      g.head_ni = nb;
+    }
+  }
+  if (ensure(&g.coef, &g.coef_cap, (size_t)ncoef * (keep ? g.nu : nb))) return -1;
+  zc *packed = g.coef + (keep ? (size_t)ncoef * ubase : 0);
   if (ensure(&g.idx, &g.idx_cap, (size_t)ncoef)) return -1;
-  if (h2d_2d(g.coef, ncoef * sizeof(zc), coef, (size_t)ldc * sizeof(zc), ncoef * sizeof(zc), nb)) return -1;
+  if (h2d_2d(packed, ncoef * sizeof(zc), coef, (size_t)ldc * sizeof(zc), ncoef * sizeof(zc), nb)) return -1;
   if (h2d(g.idx, idx, ncoef * sizeof(int))) return -1;
   size_t n = (size_t)ncoef * nb;
   if (g.fft_sp) {
     cc *u0 = g.u4 + (size_t)ubase * g.ngrid;
     CK(cudaMemsetAsync(u0, 0, g.ngrid * nb * sizeof(cc), g.st));
-    k_scatter4<<<grid1(n), 256, 0, g.st>>>(n, ncoef, g.coef, g.idx, u0, g.ngrid);
+    k_scatter4<<<grid1(n), 256, 0, g.st>>>(n, ncoef, packed, g.idx, u0, g.ngrid);
     CK(cudaGetLastError());
     if (fft_many(u0, nb, 1, CUFFT_INVERSE)) return -2;   // batched backward FFTs of the bands
   } else {
     zc *u0 = g.u + (size_t)ubase * g.ngrid;
     CK(cudaMemsetAsync(u0, 0, g.ngrid * nb * sizeof(zc), g.st));
-    k_scatter<<<grid1(n), 256, 0, g.st>>>(n, ncoef, g.coef, g.idx, u0, g.ngrid);
+    k_scatter<<<grid1(n), 256, 0, g.st>>>(n, ncoef, packed, g.idx, u0, g.ngrid);
     CK(cudaGetLastError());
     if (fft_many(u0, nb, 0, CUFFT_INVERSE)) return -2;   // batched backward FFTs of the bands
   }
@@ -1213,14 +1237,16 @@ extern "C" int chi_gpu_gemm(const zc *Wh, const zc *Vh, int kc, int ldw, int row
   const zc *At = g.At + (size_t)NG * row0, *W = Wh + row0, *V = Vh + row0;
   size_t nA = (size_t)NG * rows, nW = (size_t)rows * nen;
 #ifdef GPU_KC_MAX
-  if (!g.gemm_mp && kc > GPU_KC_MAX) kc = GPU_KC_MAX;   // HIP CGEMM: shorter blocks for rocBLAS, see gpu_api.h
+  if (!g.gemm_mp && !g.gemm_dp && kc > GPU_KC_MAX) kc = GPU_KC_MAX;   // HIP CGEMM: shorter blocks for rocBLAS, see gpu_api.h
 #endif
   if (g.gemm_mp) kc = 8192;   // FP16 path: accuracy set by the chunk length, longer blocks = fewer chi updates
   { const char *e = getenv("RESPACK_GPU_KC"); if (e && atoi(e) > 0) kc = atoi(e); }   // rows per CGEMM block (testing)
   if (kc < 1 || kc > rows) kc = rows;
   if (ensure(&g.W, &g.W_cap, nW)) return -1;
   if (h2d_2d(g.W, (size_t)rows * sizeof(zc), W, (size_t)ldw * sizeof(zc), (size_t)rows * sizeof(zc), nen)) return -1;
-  if (g.gemm_mp) {
+  if (g.gemm_dp) {
+    if (gemm_dp(At, rows, kc)) return -1;
+  } else if (g.gemm_mp) {
     if (gemm_mp(W, ldw, At, rows, kc)) return -1;
 #ifdef RESPACK_HIP
   } else if (g.fused) {

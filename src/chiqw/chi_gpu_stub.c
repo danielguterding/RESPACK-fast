@@ -5,6 +5,13 @@
 #include <stddef.h>
 static int nogpu(void) { fprintf(stderr, "chi_gpu: this calc_chiqw was built without CUDA (cmake -DRESPACK_CUDA=ON)\n"); return -100; }
 int chi_gpu_available(void) { return 0; }
+void chi_gpu_modes(int *head, int *inverse) { *head = 0; *inverse = 0; }
+int chi_gpu_head(int ng, int ni, int nj, const double *gv, void *out) {
+  (void)ng; (void)ni; (void)nj; (void)gv; (void)out; return nogpu();
+}
+int chi_gpu_inverse(int n, void *a, double *defect) {
+  (void)n; (void)a; (void)defect; return nogpu();
+}
 int chi_gpu_overlap(void) { return 0; }
 double chi_gpu_mem_total_mb(void) { return 0.0; }
 int chi_gpu_init(int a, int b, int c, int d, int e, int f) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return nogpu(); }
